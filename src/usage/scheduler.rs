@@ -2993,26 +2993,40 @@ fn header_reading_over_429(
     // A limiter verdict means the limiter refuses the account while its
     // windows read below the cap: publishing that as `Fresh` would show
     // headroom on an account that refuses inference, so the bail stands.
-    let super::inference::anthropic::ProbeAnswer::Reading {
+    // Checked again once the probe has its turn on the shared request slot,
+    // right before it sends: the slot can sit any distance ahead, and a
+    // switch or a shutdown can land during the wait.
+    let admit = || {
+        !shutting_down.load(Ordering::SeqCst)
+            && config
+                .lock()
+                .map(|c| c.is_active(&entry.name))
+                .unwrap_or(false)
+            && five_hour_live(&reading, now_epoch_secs() + HEADER_PROBE_RESET_MARGIN_SECS)
+    };
+    let Some(super::inference::anthropic::ProbeAnswer::Reading {
         info,
         limited: None,
         ..
-    } = super::inference::anthropic::probe(token, || {})
+    }) = super::inference::anthropic::probe_admitted(token, admit)
     else {
         return outcome;
     };
-    // A window counts only with its reset: the exhaustion check reads a
-    // window by its reset, and a window without one would replace the
-    // cached reset. No usable 5h window, no reading; a 7d window without a
-    // reset leaves the cached one.
+    // A reading counts only when the 5h window and every other window the
+    // headers carry has its reset: the exhaustion check reads a window by its
+    // reset, a window without one would replace the cached reset, and a 5h
+    // window kept beside a 7d window dropped for its missing reset would show
+    // headroom the week does not have. Anything less keeps the bail.
     let has_reset = |w: &UsageWindow| w.resets_at.as_deref().and_then(iso_to_epoch_secs).is_some();
     let info = *info;
-    match info.five_hour {
-        Some(window) if has_reset(&window) => reading.five_hour = Some(window),
-        _ => return outcome,
+    if !info.five_hour.as_ref().is_some_and(has_reset)
+        || info.seven_day.as_ref().is_some_and(|w| !has_reset(w))
+    {
+        return outcome;
     }
-    if let Some(window) = info.seven_day.filter(|w| has_reset(w)) {
-        reading.seven_day = Some(window);
+    reading.five_hour = info.five_hour;
+    if info.seven_day.is_some() {
+        reading.seven_day = info.seven_day;
     }
     // A `/profile` plan fetched despite the 429 is newer than the stored one.
     if let Some(plan) = outcome.plan_override.clone() {
@@ -3472,7 +3486,16 @@ fn apply_outcome_flagged(
             },
         );
         if matched && let Ok(mut st) = status.lock() {
-            st.insert(outcome.name.to_string(), outcome.status);
+            // A header reading ([`header_reading_over_429`]) is trusted only
+            // for the active account. Switched away while the probe was out,
+            // the account keeps the `/usage` 429's status, so no pass that
+            // needs `Fresh` trusts the old per-model weeks it kept.
+            let published = if outcome.usage_rate_limited && !is_active {
+                FetchStatus::RateLimited
+            } else {
+                outcome.status
+            };
+            st.insert(outcome.name.to_string(), published);
         }
     }
 

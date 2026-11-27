@@ -31907,23 +31907,95 @@ fn run_fetch_keeps_the_bail_when_the_5h_header_has_no_reset() {
     assert!(!outcome.from_fetch, "a 5h window without a reset is no reading");
 }
 
-/// A 7d header without its reset leaves the cached 7d window, reset and all;
-/// the 5h window still comes off the headers.
+/// A 7d header without its reset: the 5h header alone (40%) would land as
+/// `Fresh` beside the cached 7d window (30%) while the week reads 100%, false
+/// headroom the limiter verdict does not catch (a window at the cap carries
+/// none). A reading lands only when every window the headers carry has its
+/// reset, so the bail stands.
 #[test]
-fn run_fetch_keeps_the_cached_7d_window_when_its_header_has_no_reset() {
-    use crate::usage::epoch_secs_to_iso;
+fn run_fetch_keeps_the_bail_when_the_7d_header_has_no_reset() {
     let now = crate::usage::now_epoch_secs();
     let (reset, weekly_reset) = (now + 6_073, now + 383_473);
-    let headers = limiter_headers_with(reset, weekly_reset, |k| {
-        (k == "anthropic-ratelimit-unified-7d-reset").then_some(None)
+    let headers = limiter_headers_with(reset, weekly_reset, |k| match k {
+        "anthropic-ratelimit-unified-7d-reset" => Some(None),
+        "anthropic-ratelimit-unified-5h-utilization" => Some(Some("0.4")),
+        "anthropic-ratelimit-unified-7d-utilization" => Some(Some("1.0")),
+        _ => None,
     });
     let (outcome, seen) =
         header_fallback_run(header_fallback_prev(reset, weekly_reset), true, headers);
     assert_eq!(probes_sent(&seen), 1, "the probe ran: {seen:?}");
-    assert!(outcome.from_fetch && outcome.from_headers, "the 5h reading lands");
-    let info = outcome.info.expect("reading");
-    assert_eq!(info.five_hour.expect("5h").utilization, 100.0);
-    let week = info.seven_day.expect("7d");
-    assert_eq!(week.utilization, 30.0, "the cached 7d window stays");
-    assert_eq!(week.resets_at, Some(epoch_secs_to_iso(weekly_reset)));
+    assert!(!outcome.from_fetch, "a 7d window without a reset is no reading");
+}
+
+/// A switch lands while the probe is out, so the header reading reaches the
+/// landing for an account no longer active. It may be stored, but its status
+/// stays `RateLimited`: the return-to-preferred pass needs `Fresh`, so it does
+/// not trust the old per-model weeks the reading kept.
+#[test]
+fn a_header_reading_landing_after_a_switch_away_is_not_fresh() {
+    use crate::usage::FetchStatus;
+
+    let home = crate::testutil::HomeSandbox::new();
+    crate::testutil::register_names(&["a"]);
+    let now = crate::usage::now_epoch_secs();
+    let (reset, weekly_reset) = (now + 6_073, now + 383_473);
+    let limiter = crate::testutil::window_exhaustion_429_headers(reset, weekly_reset);
+    let (base, server) = crate::testutil::serve_endpoints_raw_with_headers(6, move |path, _| {
+        if path.starts_with("/v1/messages") {
+            (429, limiter.clone(), String::new())
+        } else if path.starts_with("/api/oauth/usage") {
+            (
+                429,
+                vec![("retry-after".to_string(), "0".to_string())],
+                r#"{"error":{"type":"rate_limit_error"}}"#.to_string(),
+            )
+        } else if path.starts_with("/api/oauth/profile") {
+            (503, Vec::new(), "{}".to_string())
+        } else {
+            (404, Vec::new(), "{}".to_string())
+        }
+    });
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let rig = HeaderFallbackRig::new(header_fallback_prev(reset, weekly_reset), true);
+    let outcome = rig.fetch();
+    assert!(outcome.from_headers, "the probe read the active account");
+
+    let status: super::StatusStore = Arc::new(RankedMutex::new(HashMap::new()));
+    let last_fetched: super::LastFetchedAt = Arc::new(RankedMutex::new(HashMap::new()));
+    super::apply_outcome(
+        outcome,
+        &rig.store,
+        &status,
+        &last_fetched,
+        &rig.streaks,
+        REFRESH_INTERVAL_MS,
+        false,
+        false,
+        &rig.weekly_reset_kicks,
+    )
+    .expect("landing stamps the next slot");
+    assert!(
+        matches!(status.lock().unwrap().get("a"), Some(FetchStatus::RateLimited)),
+        "no longer active, the header reading is not Fresh: {:?}",
+        status.lock().unwrap().get("a")
+    );
+    let _ = server.join();
+}
+
+/// The late check the header probe runs once it has its turn on the shared
+/// request slot: a `false` admit sends nothing, a `true` one sends the probe.
+#[test]
+fn probe_admitted_sends_only_what_the_late_check_admits() {
+    let home = crate::testutil::HomeSandbox::new();
+    let (base, server) = crate::testutil::serve_endpoints_raw_with_headers(1, |_, _| {
+        (200, Vec::new(), "{}".to_string())
+    });
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let refused = crate::usage::inference::anthropic::probe_admitted("tok", || false);
+    assert!(refused.is_none(), "a refused admit gives no answer");
+    let admitted = crate::usage::inference::anthropic::probe_admitted("tok", || true);
+    assert!(admitted.is_some(), "an admitted probe answers");
+    let seen = server.join().expect("listener");
+    assert_eq!(probes_sent(&seen), 1, "only the admitted probe was sent: {seen:?}");
 }

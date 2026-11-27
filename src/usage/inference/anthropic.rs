@@ -221,6 +221,11 @@ pub(crate) fn send(
 ) -> Result<MessagesResponse, ureq::Error> {
     await_request_slot(ANTHROPIC_ORIGIN);
     on_turn();
+    post(url, access_token)
+}
+
+/// The request [`send`] makes once its turn on the spacing slot has come.
+fn post(url: &str, access_token: &str) -> Result<MessagesResponse, ureq::Error> {
     let body = serde_json::json!({
         "model": MODEL,
         "max_tokens": 1,
@@ -351,11 +356,34 @@ pub(crate) enum ProbeAnswer {
 /// Probe the account `access_token` belongs to, calling `on_turn` once the
 /// request leaves the spacing slot.
 pub(crate) fn probe(access_token: &str, on_turn: impl FnOnce()) -> ProbeAnswer {
-    match send(
+    answer_of(send(
         crate::oauth::messages_endpoint().as_ref(),
         access_token,
         on_turn,
-    ) {
+    ))
+}
+
+/// [`probe`] for a caller that must re-check, once the request has its turn on
+/// the spacing slot, that sending it is still safe: `admit` runs after the
+/// slot wait and right before the request, and `false` sends nothing (`None`).
+pub(crate) fn probe_admitted(
+    access_token: &str,
+    admit: impl FnOnce() -> bool,
+) -> Option<ProbeAnswer> {
+    await_request_slot(ANTHROPIC_ORIGIN);
+    if !admit() {
+        return None;
+    }
+    Some(answer_of(post(
+        crate::oauth::messages_endpoint().as_ref(),
+        access_token,
+    )))
+}
+
+/// The answer one sent request gives: [`answer_from`] on a response, `Failed`
+/// on no response at all.
+fn answer_of(result: Result<MessagesResponse, ureq::Error>) -> ProbeAnswer {
+    match result {
         Ok(response) => answer_from(
             response.status,
             response.forbidden,
