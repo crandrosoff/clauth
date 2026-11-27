@@ -1037,6 +1037,7 @@ fn apply_outcome_records_the_ladder_it_baked_for_the_clamp_to_compose_on() {
         rotated: None,
         from_fetch: false,
         from_headers: false,
+        usage_rate_limited: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -1808,6 +1809,7 @@ fn failed_unmask_outcome_defers_and_streaks_like_a_429() {
         rotated: None,
         from_fetch: false,
         from_headers: false,
+        usage_rate_limited: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -1997,6 +1999,7 @@ fn cached_fallback_does_not_clobber_store() {
             rotated: None,
             from_fetch: false,
             from_headers: false,
+            usage_rate_limited: false,
             refresh_failed: false,
             login_gone: false,
             plan_override: None,
@@ -2039,6 +2042,7 @@ fn cached_fallback_does_not_clobber_store() {
             rotated: None,
             from_fetch: false,
             from_headers: false,
+            usage_rate_limited: false,
             refresh_failed: false,
             login_gone: false,
             plan_override: None,
@@ -2388,6 +2392,7 @@ fn fresh_body_stamps_fetched_at_and_reads_not_stale() {
             rotated: None,
             from_fetch: true,
             from_headers: false,
+            usage_rate_limited: false,
             refresh_failed: false,
             login_gone: false,
             plan_override: None,
@@ -3599,6 +3604,7 @@ fn apply_outcome_marks_the_weekly_reset_re_test() {
         rotated: None,
         from_fetch: true,
         from_headers: false,
+        usage_rate_limited: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -3994,6 +4000,7 @@ fn drain_arms_the_weekly_reset_mark_only_for_opted_in_profiles() {
         rotated: None,
         from_fetch: true,
         from_headers: false,
+        usage_rate_limited: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -12814,6 +12821,7 @@ fn retry_after_defers_next_fetch_slot() {
         rotated: None,
         from_fetch: false,
         from_headers: false,
+        usage_rate_limited: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -12994,6 +13002,7 @@ fn consecutive_rate_limits_back_off_exponentially() {
         rotated: None,
         from_fetch,
         from_headers: false,
+        usage_rate_limited: false,
         retry_after: None,
         oauth_identity: crate::usage::OAuthIdentity::default(),
         sent_access_token: String::new(),
@@ -13102,6 +13111,7 @@ fn hint_present_429s_still_ride_the_streak_ladder() {
         rotated: None,
         from_fetch: false,
         from_headers: false,
+        usage_rate_limited: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -13172,6 +13182,7 @@ fn transient_errors_preserve_rate_limit_streak() {
         rotated: None,
         from_fetch: false,
         from_headers: false,
+        usage_rate_limited: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -16860,6 +16871,7 @@ fn apply_outcome_threads_is_active_into_the_deferral() {
         rotated: None,
         from_fetch: false,
         from_headers: false,
+        usage_rate_limited: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -16983,6 +16995,7 @@ fn cached_outcome(name: &str) -> super::FetchOutcome {
         rotated: None,
         from_fetch: false,
         from_headers: false,
+        usage_rate_limited: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -31318,6 +31331,7 @@ fn land_reading_after_a_reset(name: &str, reading: crate::usage::UsageInfo, fres
         rotated: None,
         from_fetch: fresh,
         from_headers: false,
+        usage_rate_limited: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -31500,5 +31514,253 @@ fn the_probe_leg_clears_a_credit_refusal_on_a_window_reset_in_the_chain_or_not()
     assert!(
         probe_reset_clears(false),
         "a profile in no chain is cleared"
+    );
+}
+
+/// Shared fixture for the header-reading tests: one OAuth pair profile `a`,
+/// saved so the landing's identity compare matches, and a store holding the
+/// last good `/usage` reading the scheduler kept while `/usage` 429s.
+struct HeaderFallbackRig {
+    config: crate::profile::ConfigHandle,
+    entry: TokenEntry,
+    store: super::UsageStore,
+    refetch: super::RefetchQueue,
+    activity: super::ActivityStore,
+    streaks: super::PollStreaks,
+    blocks: super::KickBlocks,
+    weekly_reset_kicks: super::WeeklyResetKicks,
+    queue: crate::usage::AutoStartQueueState,
+}
+
+impl HeaderFallbackRig {
+    fn new(prev: crate::usage::UsageInfo) -> Self {
+        use crate::profile::{AppConfig, AppState};
+        let app_config = AppConfig {
+            state: AppState::default(),
+            profiles: vec![oauth_profile_disabled("a", false)],
+        };
+        crate::profile::save_profile(&app_config.profiles[0]).expect("save profile");
+        // The last good body is on disk too, as every live fetch leaves it: a
+        // 429 with no disk cache reads as `Failed`, not `RateLimited`.
+        crate::profile_cache::write_profile_cache(
+            &crate::profile::ProfileName::from("a"),
+            crate::profile_cache::USAGE_CACHE_FILE,
+            &prev,
+        );
+        let entry = collect_one_token_for_landing(&app_config);
+        Self {
+            config: Arc::new(RankedMutex::new(app_config)),
+            entry,
+            store: Arc::new(RankedMutex::new(HashMap::from([("a".to_string(), prev)]))),
+            refetch: Arc::new(RankedMutex::new(HashSet::new())),
+            activity: crate::testutil::fresh_activity(),
+            streaks: Arc::new(RankedMutex::new(HashMap::new())),
+            blocks: Arc::new(RankedMutex::new(HashMap::new())),
+            weekly_reset_kicks: Arc::new(RankedMutex::new(HashSet::new())),
+            queue: crate::usage::new_auto_start_queue_state(),
+        }
+    }
+
+    /// One worker's run, stamped with the spawn identity, token and epoch
+    /// as `fetch_oauth_due_with_flagged` stamps it before the landing.
+    fn fetch(&self) -> super::FetchOutcome {
+        let mut outcome = super::run_fetch(
+            &self.config,
+            self.entry.clone(),
+            &self.store,
+            &self.refetch,
+            &self.activity,
+            &self.streaks,
+            &self.blocks,
+            &self.weekly_reset_kicks,
+            &HashSet::new(),
+            &self.queue,
+            REFRESH_INTERVAL_MS,
+        );
+        outcome.sent_access_token = self.entry.access_token.clone();
+        outcome.oauth_identity = self.entry.oauth_identity.clone();
+        outcome.epoch_at_spawn = self.entry.epoch_at_spawn;
+        outcome
+    }
+}
+
+/// The last good reading before the lockout: 5h at 23% and 7d at 30%, both
+/// windows still open, with a plan and a per-model week a header reading does
+/// not carry.
+fn header_fallback_prev(five_hour_reset: i64, weekly_reset: i64) -> crate::usage::UsageInfo {
+    use crate::usage::{PlanInfo, ScopedWindow, UsageInfo, UsageWindow, epoch_secs_to_iso};
+    UsageInfo {
+        plan: Some(PlanInfo {
+            subscription_status: Some("active".to_string()),
+            ..PlanInfo::default()
+        }),
+        five_hour: Some(UsageWindow {
+            utilization: 23.0,
+            resets_at: Some(epoch_secs_to_iso(five_hour_reset)),
+        }),
+        seven_day: Some(UsageWindow {
+            utilization: 30.0,
+            resets_at: Some(epoch_secs_to_iso(weekly_reset)),
+        }),
+        weekly_scoped: vec![ScopedWindow {
+            label: "7d fable".to_string(),
+            window: UsageWindow {
+                utilization: 12.0,
+                resets_at: Some(epoch_secs_to_iso(weekly_reset)),
+            },
+        }],
+        ..UsageInfo::default()
+    }
+}
+
+/// The 2026-11-27 replay (uwuclxdy/clauth#193): `/usage` 429s the busy active
+/// account for two hours while its sessions burn the 5h window from 23% to the
+/// cap. With the last 5h window still open, the OAuth leg reads the account off
+/// one messages request instead (here the limiter's own 429 with its spent 5h
+/// window), and the landing stores that reading as a live one:
+///   * the store shows the header windows (5h 100%, 7d 62%), so the walk can
+///     switch off the spent account;
+///   * the plan and the per-model week the headers do not carry stay;
+///   * the status reads `Fresh`, so the switch scan trusts the reading;
+///   * the `/usage` 429 still counts on the streak and keeps the `/usage`
+///     wait, and the probe's own `retry-after` never becomes it.
+#[test]
+fn run_fetch_reads_headers_when_usage_429s_on_an_open_window() {
+    use crate::usage::FetchStatus;
+
+    let home = crate::testutil::HomeSandbox::new();
+    crate::testutil::register_names(&["a"]);
+    let now = crate::usage::now_epoch_secs();
+    let reset = now + 6_073;
+    let weekly_reset = now + 383_473;
+    let limiter = crate::testutil::window_exhaustion_429_headers(reset, weekly_reset);
+    let (base, server) = crate::testutil::serve_endpoints_raw_with_headers(6, move |path, _| {
+        if path.starts_with("/v1/messages") {
+            (429, limiter.clone(), String::new())
+        } else if path.starts_with("/api/oauth/usage") {
+            (
+                429,
+                vec![("retry-after".to_string(), "0".to_string())],
+                r#"{"error":{"type":"rate_limit_error"}}"#.to_string(),
+            )
+        } else if path.starts_with("/api/oauth/profile") {
+            // No fresh `/profile` reading rides along, so the stored plan
+            // is the one the landing must keep.
+            (503, Vec::new(), "{}".to_string())
+        } else {
+            (404, Vec::new(), "{}".to_string())
+        }
+    });
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let rig = HeaderFallbackRig::new(header_fallback_prev(reset, weekly_reset));
+
+    let outcome = rig.fetch();
+    assert!(
+        outcome.from_fetch && outcome.from_headers,
+        "a 429 on an open window lands a live header reading"
+    );
+    assert_eq!(
+        outcome.retry_after,
+        Some(std::time::Duration::ZERO),
+        "the /usage 429's wait rides along, never the probe's retry-after"
+    );
+
+    let status: super::StatusStore = Arc::new(RankedMutex::new(HashMap::new()));
+    let last_fetched: super::LastFetchedAt = Arc::new(RankedMutex::new(HashMap::new()));
+    super::apply_outcome(
+        outcome,
+        &rig.store,
+        &status,
+        &last_fetched,
+        &rig.streaks,
+        REFRESH_INTERVAL_MS,
+        true,
+        false,
+        &rig.weekly_reset_kicks,
+    )
+    .expect("landing stamps the next slot");
+
+    let stored = rig.store.lock().unwrap().get("a").cloned().expect("entry");
+    let five = stored.five_hour.expect("5h window");
+    assert_eq!(five.utilization, 100.0, "5h comes off the headers");
+    assert_eq!(
+        stored.seven_day.expect("7d window").utilization,
+        62.0,
+        "7d comes off the headers"
+    );
+    assert_eq!(
+        stored.plan.and_then(|p| p.subscription_status).as_deref(),
+        Some("active"),
+        "the plan the headers do not carry stays"
+    );
+    assert_eq!(
+        stored
+            .weekly_scoped
+            .iter()
+            .map(|w| w.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["7d fable"],
+        "the per-model week the headers do not carry stays"
+    );
+    assert!(
+        matches!(status.lock().unwrap().get("a"), Some(FetchStatus::Fresh)),
+        "the switch scan trusts a header reading"
+    );
+    assert_eq!(
+        rig.streaks
+            .lock()
+            .unwrap()
+            .get("a")
+            .map(|c| c.rate_limit),
+        Some(1),
+        "the /usage 429 still counts, so its back-off ladder holds"
+    );
+
+    let seen = server.join().expect("listener");
+    assert_eq!(
+        seen.iter()
+            .filter(|p| p.starts_with("POST /v1/messages"))
+            .count(),
+        1,
+        "one probe per refused /usage poll: {seen:?}"
+    );
+}
+
+/// #110's rule: the probe is a real messages request, which opens a 5h window
+/// on an account that has none. With the last 5h window already past its
+/// reset, the 429 bails to the cache as before and nothing is sent to the
+/// messages endpoint.
+#[test]
+fn run_fetch_sends_no_probe_when_the_last_5h_window_has_lapsed() {
+    let home = crate::testutil::HomeSandbox::new();
+    crate::testutil::register_names(&["a"]);
+    let now = crate::usage::now_epoch_secs();
+    let (base, server) = crate::testutil::serve_endpoints_raw_with_headers(6, move |path, _| {
+        if path.starts_with("/v1/messages") {
+            (200, Vec::new(), "{}".to_string())
+        } else if path.starts_with("/api/oauth/usage") {
+            (
+                429,
+                vec![("retry-after".to_string(), "0".to_string())],
+                r#"{"error":{"type":"rate_limit_error"}}"#.to_string(),
+            )
+        } else if path.starts_with("/api/oauth/profile") {
+            (200, Vec::new(), "{}".to_string())
+        } else {
+            (404, Vec::new(), "{}".to_string())
+        }
+    });
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let rig = HeaderFallbackRig::new(header_fallback_prev(now - 60, now + 383_473));
+
+    let outcome = rig.fetch();
+    assert!(
+        !outcome.from_fetch,
+        "a lapsed 5h window keeps the cached bail"
+    );
+    let seen = server.join().expect("listener");
+    assert!(
+        !seen.iter().any(|p| p.starts_with("POST /v1/messages")),
+        "no probe opens a window: {seen:?}"
     );
 }

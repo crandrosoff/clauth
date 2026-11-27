@@ -1705,6 +1705,11 @@ struct FetchOutcome {
     /// the windows the response sent but no verdict on whether the plan has a
     /// 5h limit, so [`apply_outcome`] carries the stored mark forward.
     from_headers: bool,
+    /// A header reading taken because `/usage` 429'd
+    /// ([`header_reading_over_429`]): the status says `Fresh`, but the
+    /// streak and the next-slot deferral still count the `/usage` 429, so the
+    /// endpoint keeps its back-off ladder.
+    usage_rate_limited: bool,
     /// Server `retry-after` hint from a 429; [`apply_outcome`] turns it into a
     /// deferred next-fetch slot for this profile.
     retry_after: Option<Duration>,
@@ -1752,6 +1757,7 @@ impl FetchOutcome {
             rotated,
             from_fetch: true,
             from_headers: false,
+            usage_rate_limited: false,
             retry_after: None,
             refresh_failed: false,
             login_gone: false,
@@ -1812,6 +1818,7 @@ impl FetchOutcome {
             rotated,
             from_fetch: false,
             from_headers: false,
+            usage_rate_limited: false,
             retry_after,
             refresh_failed: false,
             login_gone: false,
@@ -2907,7 +2914,76 @@ fn run_fetch_flagged(
     if outcome.rotated.is_none() {
         outcome.rotated = kick_rotated;
     }
-    outcome
+    header_reading_over_429(&entry, store, outcome, shutting_down)
+}
+
+/// While `/usage` refuses a pair account, read its windows off one messages
+/// request's `anthropic-ratelimit-unified-*` headers instead (#193). The busy
+/// active account is the one `/usage` locks out, for an hour or more, while
+/// every reply its sessions get still carries these headers. Without this the
+/// walk sees the last good reading for the whole lockout, and the sessions hit
+/// the limit before any switch.
+///
+/// Only inside windows already open (#110's rule): the probe is a real
+/// 1-token request, so on an account whose last 5h window lapsed it would
+/// open a new one. Only on a 429 that bailed to the cache, so a dead token, a
+/// gone login or a re-anchored login keeps its own path. The reading replaces
+/// the 5h and 7d windows and keeps the rest of the last body (plan, per-model
+/// weeks, spend), which the headers do not carry and which stay as old as
+/// that body. The `/usage` 429's wait and streak still govern the next
+/// `/usage` poll, so the probe runs at most once per refused poll. The
+/// probe's own `retry-after` is the messages limiter's and is dropped.
+fn header_reading_over_429(
+    entry: &TokenEntry,
+    store: &UsageStore,
+    outcome: FetchOutcome,
+    shutting_down: &AtomicBool,
+) -> FetchOutcome {
+    if !matches!(outcome.status, FetchStatus::RateLimited)
+        || outcome.from_fetch
+        || outcome.reanchored
+        || outcome.login_gone
+        || shutting_down.load(Ordering::SeqCst)
+    {
+        return outcome;
+    }
+    let now_secs = now_epoch_secs();
+    let Some(mut reading) = store
+        .lock()
+        .ok()
+        .and_then(|s| s.get(entry.name.as_str()).cloned())
+    else {
+        return outcome;
+    };
+    if !five_hour_live(&reading, now_secs) || !crate::usage::long_window_live(&reading, now_secs) {
+        return outcome;
+    }
+    let token = outcome
+        .rotated
+        .as_ref()
+        .map_or(entry.access_token.as_str(), |(access, _)| access.as_str());
+    let super::inference::anthropic::ProbeAnswer::Reading { info, .. } =
+        super::inference::anthropic::probe(token, || {})
+    else {
+        return outcome;
+    };
+    if info.five_hour.is_some() {
+        reading.five_hour = info.five_hour;
+    }
+    if info.seven_day.is_some() {
+        reading.seven_day = info.seven_day;
+    }
+    // A `/profile` plan fetched despite the 429 is newer than the stored one.
+    if let Some(plan) = outcome.plan_override.clone() {
+        reading.plan = Some(plan);
+    }
+    let mut live = FetchOutcome::live(&entry.name, reading, outcome.rotated).with_headers();
+    live.usage_rate_limited = true;
+    live.retry_after = outcome.retry_after;
+    live.refresh_failed = outcome.refresh_failed;
+    live.profile_wanted = outcome.profile_wanted;
+    live.profile_attempt_at = outcome.profile_attempt_at;
+    live
 }
 
 /// Clamp a NON-HINT extra deferral (ms) so the total gap `interval + extra`
@@ -3317,11 +3393,16 @@ fn apply_outcome_flagged(
     // `now + retry_after` (capped); a 429 with no hint backs off exponentially by
     // the consecutive-429 count; everything else keeps the cadence. Live fetches
     // also get a per-profile spread so two profiles don't fall due on the same tick.
-    let rate_limited = matches!(outcome.status, FetchStatus::RateLimited);
+    let streak_status = if outcome.usage_rate_limited {
+        FetchStatus::RateLimited
+    } else {
+        outcome.status
+    };
+    let rate_limited = matches!(streak_status, FetchStatus::RateLimited);
     let counts = update_streaks(
         streaks,
         &outcome.name,
-        outcome.status,
+        streak_status,
         outcome.refresh_failed,
     );
     let defer = next_slot_deferral(
