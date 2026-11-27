@@ -31533,10 +31533,13 @@ struct HeaderFallbackRig {
 }
 
 impl HeaderFallbackRig {
-    fn new(prev: crate::usage::UsageInfo) -> Self {
+    fn new(prev: crate::usage::UsageInfo, active: bool) -> Self {
         use crate::profile::{AppConfig, AppState};
         let app_config = AppConfig {
-            state: AppState::default(),
+            state: AppState {
+                active_profile: active.then(|| "a".into()),
+                ..AppState::default()
+            },
             profiles: vec![oauth_profile_disabled("a", false)],
         };
         crate::profile::save_profile(&app_config.profiles[0]).expect("save profile");
@@ -31652,7 +31655,7 @@ fn run_fetch_reads_headers_when_usage_429s_on_an_open_window() {
         }
     });
     let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
-    let rig = HeaderFallbackRig::new(header_fallback_prev(reset, weekly_reset));
+    let rig = HeaderFallbackRig::new(header_fallback_prev(reset, weekly_reset), true);
 
     let outcome = rig.fetch();
     assert!(
@@ -31751,7 +31754,7 @@ fn run_fetch_sends_no_probe_when_the_last_5h_window_has_lapsed() {
         }
     });
     let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
-    let rig = HeaderFallbackRig::new(header_fallback_prev(now - 60, now + 383_473));
+    let rig = HeaderFallbackRig::new(header_fallback_prev(now - 60, now + 383_473), true);
 
     let outcome = rig.fetch();
     assert!(
@@ -31763,4 +31766,164 @@ fn run_fetch_sends_no_probe_when_the_last_5h_window_has_lapsed() {
         !seen.iter().any(|p| p.starts_with("POST /v1/messages")),
         "no probe opens a window: {seen:?}"
     );
+}
+
+/// One `run_fetch` on the rig while `/usage` 429s and the messages endpoint
+/// answers 429 with `messages` as its headers. Returns the outcome and every
+/// request the server saw.
+fn header_fallback_run(
+    prev: crate::usage::UsageInfo,
+    active: bool,
+    messages: Vec<(String, String)>,
+) -> (super::FetchOutcome, Vec<String>) {
+    let home = crate::testutil::HomeSandbox::new();
+    crate::testutil::register_names(&["a"]);
+    let (base, server) = crate::testutil::serve_endpoints_raw_with_headers(6, move |path, _| {
+        if path.starts_with("/v1/messages") {
+            (429, messages.clone(), String::new())
+        } else if path.starts_with("/api/oauth/usage") {
+            (
+                429,
+                vec![("retry-after".to_string(), "0".to_string())],
+                r#"{"error":{"type":"rate_limit_error"}}"#.to_string(),
+            )
+        } else if path.starts_with("/api/oauth/profile") {
+            (503, Vec::new(), "{}".to_string())
+        } else {
+            (404, Vec::new(), "{}".to_string())
+        }
+    });
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let rig = HeaderFallbackRig::new(prev, active);
+    let outcome = rig.fetch();
+    let seen = server.join().expect("listener");
+    (outcome, seen)
+}
+
+fn probes_sent(seen: &[String]) -> usize {
+    seen.iter()
+        .filter(|p| p.starts_with("POST /v1/messages"))
+        .count()
+}
+
+/// The limiter's 429 with one header dropped or one value replaced.
+fn limiter_headers_with(
+    reset: i64,
+    weekly_reset: i64,
+    edit: impl Fn(&str) -> Option<Option<&'static str>>,
+) -> Vec<(String, String)> {
+    crate::testutil::window_exhaustion_429_headers(reset, weekly_reset)
+        .into_iter()
+        .filter_map(|(k, v)| match edit(&k) {
+            None => Some((k, v)),
+            Some(Some(new)) => Some((k, new.to_string())),
+            Some(None) => None,
+        })
+        .collect()
+}
+
+/// An idle account's `/usage` shows a 0% 5h window with a reset ahead, a window
+/// nothing has opened. A messages request would open it (#110), so no probe.
+#[test]
+fn run_fetch_sends_no_probe_on_an_idle_zero_percent_window() {
+    let now = crate::usage::now_epoch_secs();
+    let (reset, weekly_reset) = (now + 6_073, now + 383_473);
+    let mut prev = header_fallback_prev(reset, weekly_reset);
+    prev.five_hour.as_mut().expect("5h").utilization = 0.0;
+    let (outcome, seen) = header_fallback_run(
+        prev,
+        true,
+        crate::testutil::window_exhaustion_429_headers(reset, weekly_reset),
+    );
+    assert!(!outcome.from_fetch, "an idle window keeps the cached bail");
+    assert_eq!(probes_sent(&seen), 0, "no probe opens a window: {seen:?}");
+}
+
+/// A window about to reset: the probe waits its turn on the shared request
+/// slot before it sends, and a request landing after the reset opens the next
+/// window, so a reset inside the margin sends no probe.
+#[test]
+fn run_fetch_sends_no_probe_when_the_5h_reset_is_too_close() {
+    let now = crate::usage::now_epoch_secs();
+    let (reset, weekly_reset) = (now + 60, now + 383_473);
+    let (outcome, seen) = header_fallback_run(
+        header_fallback_prev(reset, weekly_reset),
+        true,
+        crate::testutil::window_exhaustion_429_headers(reset, weekly_reset),
+    );
+    assert!(!outcome.from_fetch, "a closing window keeps the cached bail");
+    assert_eq!(probes_sent(&seen), 0, "no probe near the reset: {seen:?}");
+}
+
+/// Only the active account is read off the headers. A fresh header reading on
+/// another account would let the return-to-preferred pass trust its old
+/// per-model weeks, so a refused `/usage` poll on it bails as before.
+#[test]
+fn run_fetch_sends_no_probe_for_an_account_that_is_not_active() {
+    let now = crate::usage::now_epoch_secs();
+    let (reset, weekly_reset) = (now + 6_073, now + 383_473);
+    let (outcome, seen) = header_fallback_run(
+        header_fallback_prev(reset, weekly_reset),
+        false,
+        crate::testutil::window_exhaustion_429_headers(reset, weekly_reset),
+    );
+    assert!(!outcome.from_fetch, "a non-active account keeps the cached bail");
+    assert_eq!(probes_sent(&seen), 0, "no probe for it: {seen:?}");
+}
+
+/// The limiter refuses the account while its windows read below the cap (5h at
+/// 40%): the reading carries a limiter verdict, and publishing it as `Fresh`
+/// would show headroom on an account that refuses inference. The fetch stays a
+/// `RateLimited` bail.
+#[test]
+fn run_fetch_keeps_the_bail_when_the_probe_carries_a_limiter_verdict() {
+    let now = crate::usage::now_epoch_secs();
+    let (reset, weekly_reset) = (now + 6_073, now + 383_473);
+    let headers = limiter_headers_with(reset, weekly_reset, |k| {
+        (k == "anthropic-ratelimit-unified-5h-utilization").then_some(Some("0.4"))
+    });
+    let (outcome, seen) =
+        header_fallback_run(header_fallback_prev(reset, weekly_reset), true, headers);
+    assert_eq!(probes_sent(&seen), 1, "the probe ran: {seen:?}");
+    assert!(!outcome.from_fetch, "a refused account keeps the cached bail");
+    assert!(
+        matches!(outcome.status, crate::usage::FetchStatus::RateLimited),
+        "the status stays RateLimited"
+    );
+}
+
+/// A 5h header without its reset gives a window the exhaustion check cannot
+/// read: the fetch keeps the bail and the cached window with its reset.
+#[test]
+fn run_fetch_keeps_the_bail_when_the_5h_header_has_no_reset() {
+    let now = crate::usage::now_epoch_secs();
+    let (reset, weekly_reset) = (now + 6_073, now + 383_473);
+    let headers = limiter_headers_with(reset, weekly_reset, |k| {
+        (k == "anthropic-ratelimit-unified-5h-reset").then_some(None)
+    });
+    let (outcome, seen) =
+        header_fallback_run(header_fallback_prev(reset, weekly_reset), true, headers);
+    assert_eq!(probes_sent(&seen), 1, "the probe ran: {seen:?}");
+    assert!(!outcome.from_fetch, "a 5h window without a reset is no reading");
+}
+
+/// A 7d header without its reset leaves the cached 7d window, reset and all;
+/// the 5h window still comes off the headers.
+#[test]
+fn run_fetch_keeps_the_cached_7d_window_when_its_header_has_no_reset() {
+    use crate::usage::epoch_secs_to_iso;
+    let now = crate::usage::now_epoch_secs();
+    let (reset, weekly_reset) = (now + 6_073, now + 383_473);
+    let headers = limiter_headers_with(reset, weekly_reset, |k| {
+        (k == "anthropic-ratelimit-unified-7d-reset").then_some(None)
+    });
+    let (outcome, seen) =
+        header_fallback_run(header_fallback_prev(reset, weekly_reset), true, headers);
+    assert_eq!(probes_sent(&seen), 1, "the probe ran: {seen:?}");
+    assert!(outcome.from_fetch && outcome.from_headers, "the 5h reading lands");
+    let info = outcome.info.expect("reading");
+    assert_eq!(info.five_hour.expect("5h").utilization, 100.0);
+    let week = info.seven_day.expect("7d");
+    assert_eq!(week.utilization, 30.0, "the cached 7d window stays");
+    assert_eq!(week.resets_at, Some(epoch_secs_to_iso(weekly_reset)));
 }

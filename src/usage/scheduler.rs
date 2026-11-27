@@ -2914,10 +2914,16 @@ fn run_fetch_flagged(
     if outcome.rotated.is_none() {
         outcome.rotated = kick_rotated;
     }
-    header_reading_over_429(&entry, store, outcome, shutting_down)
+    header_reading_over_429(config, &entry, store, outcome, shutting_down)
 }
 
-/// While `/usage` refuses a pair account, read its windows off one messages
+/// How far ahead the stored 5h reset must sit before [`header_reading_over_429`]
+/// sends its probe. The probe waits its turn on the shared `api.anthropic.com`
+/// request slot (5 s per queued request) before it sends, and a request that
+/// lands after the reset opens the next window.
+const HEADER_PROBE_RESET_MARGIN_SECS: i64 = 300;
+
+/// While `/usage` refuses the active pair account, read its windows off one messages
 /// request's `anthropic-ratelimit-unified-*` headers instead (#193). The busy
 /// active account is the one `/usage` locks out, for an hour or more, while
 /// every reply its sessions get still carries these headers. Without this the
@@ -2934,6 +2940,7 @@ fn run_fetch_flagged(
 /// `/usage` poll, so the probe runs at most once per refused poll. The
 /// probe's own `retry-after` is the messages limiter's and is dropped.
 fn header_reading_over_429(
+    config: &crate::profile::ConfigHandle,
     entry: &TokenEntry,
     store: &UsageStore,
     outcome: FetchOutcome,
@@ -2947,6 +2954,16 @@ fn header_reading_over_429(
     {
         return outcome;
     }
+    // The active account only: its running sessions are what the switch
+    // protects. A fresh header reading on another account would let the
+    // return-to-preferred pass trust its old per-model weeks and spend.
+    let is_active = config
+        .lock()
+        .map(|c| c.is_active(&entry.name))
+        .unwrap_or(false);
+    if !is_active {
+        return outcome;
+    }
     let now_secs = now_epoch_secs();
     let Some(mut reading) = store
         .lock()
@@ -2955,23 +2972,47 @@ fn header_reading_over_429(
     else {
         return outcome;
     };
-    if !five_hour_live(&reading, now_secs) || !crate::usage::long_window_live(&reading, now_secs) {
+    // The probe is a messages request, which opens a 5h window (#110). Send it
+    // only into a window already opened: an idle account shows 0% with a reset
+    // ahead, a window nothing opened. The reset must also sit a margin ahead,
+    // since the probe queues on the shared request slot before it sends.
+    let opened = reading
+        .five_hour
+        .as_ref()
+        .is_some_and(|w| w.utilization > 0.0);
+    if !opened
+        || !five_hour_live(&reading, now_secs + HEADER_PROBE_RESET_MARGIN_SECS)
+        || !crate::usage::long_window_live(&reading, now_secs)
+    {
         return outcome;
     }
     let token = outcome
         .rotated
         .as_ref()
         .map_or(entry.access_token.as_str(), |(access, _)| access.as_str());
-    let super::inference::anthropic::ProbeAnswer::Reading { info, .. } =
-        super::inference::anthropic::probe(token, || {})
+    // A limiter verdict means the limiter refuses the account while its
+    // windows read below the cap: publishing that as `Fresh` would show
+    // headroom on an account that refuses inference, so the bail stands.
+    let super::inference::anthropic::ProbeAnswer::Reading {
+        info,
+        limited: None,
+        ..
+    } = super::inference::anthropic::probe(token, || {})
     else {
         return outcome;
     };
-    if info.five_hour.is_some() {
-        reading.five_hour = info.five_hour;
+    // A window counts only with its reset: the exhaustion check reads a
+    // window by its reset, and a window without one would replace the
+    // cached reset. No usable 5h window, no reading; a 7d window without a
+    // reset leaves the cached one.
+    let has_reset = |w: &UsageWindow| w.resets_at.as_deref().and_then(iso_to_epoch_secs).is_some();
+    let info = *info;
+    match info.five_hour {
+        Some(window) if has_reset(&window) => reading.five_hour = Some(window),
+        _ => return outcome,
     }
-    if info.seven_day.is_some() {
-        reading.seven_day = info.seven_day;
+    if let Some(window) = info.seven_day.filter(|w| has_reset(w)) {
+        reading.seven_day = Some(window);
     }
     // A `/profile` plan fetched despite the 429 is newer than the stored one.
     if let Some(plan) = outcome.plan_override.clone() {
