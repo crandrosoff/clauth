@@ -31724,11 +31724,7 @@ fn run_fetch_reads_headers_when_usage_429s_on_an_open_window() {
         "the switch scan trusts a header reading"
     );
     assert_eq!(
-        rig.streaks
-            .lock()
-            .unwrap()
-            .get("a")
-            .map(|c| c.rate_limit),
+        rig.streaks.lock().unwrap().get("a").map(|c| c.rate_limit),
         Some(1),
         "the /usage 429 still counts, so its back-off ladder holds"
     );
@@ -31865,7 +31861,10 @@ fn run_fetch_sends_no_probe_when_the_5h_reset_is_too_close() {
         true,
         crate::testutil::window_exhaustion_429_headers(reset, weekly_reset),
     );
-    assert!(!outcome.from_fetch, "a closing window keeps the cached bail");
+    assert!(
+        !outcome.from_fetch,
+        "a closing window keeps the cached bail"
+    );
     assert_eq!(probes_sent(&seen), 0, "no probe near the reset: {seen:?}");
 }
 
@@ -31881,7 +31880,10 @@ fn run_fetch_sends_no_probe_for_an_account_that_is_not_active() {
         false,
         crate::testutil::window_exhaustion_429_headers(reset, weekly_reset),
     );
-    assert!(!outcome.from_fetch, "a non-active account keeps the cached bail");
+    assert!(
+        !outcome.from_fetch,
+        "a non-active account keeps the cached bail"
+    );
     assert_eq!(probes_sent(&seen), 0, "no probe for it: {seen:?}");
 }
 
@@ -31899,7 +31901,10 @@ fn run_fetch_keeps_the_bail_when_the_probe_carries_a_limiter_verdict() {
     let (outcome, seen) =
         header_fallback_run(header_fallback_prev(reset, weekly_reset), true, headers);
     assert_eq!(probes_sent(&seen), 1, "the probe ran: {seen:?}");
-    assert!(!outcome.from_fetch, "a refused account keeps the cached bail");
+    assert!(
+        !outcome.from_fetch,
+        "a refused account keeps the cached bail"
+    );
     assert!(
         matches!(outcome.status, crate::usage::FetchStatus::RateLimited),
         "the status stays RateLimited"
@@ -31918,7 +31923,10 @@ fn run_fetch_keeps_the_bail_when_the_5h_header_has_no_reset() {
     let (outcome, seen) =
         header_fallback_run(header_fallback_prev(reset, weekly_reset), true, headers);
     assert_eq!(probes_sent(&seen), 1, "the probe ran: {seen:?}");
-    assert!(!outcome.from_fetch, "a 5h window without a reset is no reading");
+    assert!(
+        !outcome.from_fetch,
+        "a 5h window without a reset is no reading"
+    );
 }
 
 /// A 7d header without its reset: the 5h header alone (40%) would land as
@@ -31939,7 +31947,10 @@ fn run_fetch_keeps_the_bail_when_the_7d_header_has_no_reset() {
     let (outcome, seen) =
         header_fallback_run(header_fallback_prev(reset, weekly_reset), true, headers);
     assert_eq!(probes_sent(&seen), 1, "the probe ran: {seen:?}");
-    assert!(!outcome.from_fetch, "a 7d window without a reset is no reading");
+    assert!(
+        !outcome.from_fetch,
+        "a 7d window without a reset is no reading"
+    );
 }
 
 /// A switch lands while the probe is out, so the header reading reaches the
@@ -31990,7 +32001,10 @@ fn a_header_reading_landing_after_a_switch_away_is_not_fresh() {
     )
     .expect("landing stamps the next slot");
     assert!(
-        matches!(status.lock().unwrap().get("a"), Some(FetchStatus::RateLimited)),
+        matches!(
+            status.lock().unwrap().get("a"),
+            Some(FetchStatus::RateLimited)
+        ),
         "no longer active, the header reading is not Fresh: {:?}",
         status.lock().unwrap().get("a")
     );
@@ -32011,7 +32025,11 @@ fn probe_admitted_sends_only_what_the_late_check_admits() {
     let admitted = crate::usage::inference::anthropic::probe_admitted("tok", || true);
     assert!(admitted.is_some(), "an admitted probe answers");
     let seen = server.join().expect("listener");
-    assert_eq!(probes_sent(&seen), 1, "only the admitted probe was sent: {seen:?}");
+    assert_eq!(
+        probes_sent(&seen),
+        1,
+        "only the admitted probe was sent: {seen:?}"
+    );
 }
 
 /// The 2026-11-28 replay: `/usage` 429s the busy active account with a long
@@ -32065,7 +32083,10 @@ fn run_fetch_probes_at_cadence_while_usage_waits_out_its_lockout() {
     };
 
     let first = rig.fetch();
-    assert!(first.from_headers, "the refused poll lands a header reading");
+    assert!(
+        first.from_headers,
+        "the refused poll lands a header reading"
+    );
     let landed_at = crate::usage::now_ms();
     let stamp = land(first);
     // The slot falls due at `stamp + interval`; the per-profile spread adds
@@ -32085,11 +32106,7 @@ fn run_fetch_probes_at_cadence_while_usage_waits_out_its_lockout() {
     );
     land(second);
     assert_eq!(
-        rig.streaks
-            .lock()
-            .unwrap()
-            .get("a")
-            .map(|c| c.rate_limit),
+        rig.streaks.lock().unwrap().get("a").map(|c| c.rate_limit),
         Some(1),
         "a skipped /usage poll adds nothing to its streak"
     );
@@ -32099,7 +32116,10 @@ fn run_fetch_probes_at_cadence_while_usage_waits_out_its_lockout() {
         .iter()
         .filter(|p| p.starts_with("GET /api/oauth/usage"))
         .count();
-    assert_eq!(usage_polls, 1, "/usage is asked once, during its wait never: {seen:?}");
+    assert_eq!(
+        usage_polls, 1,
+        "/usage is asked once, during its wait never: {seen:?}"
+    );
     assert_eq!(probes_sent(&seen), 2, "one probe per slot: {seen:?}");
 }
 
@@ -32171,6 +32191,42 @@ fn a_slot_inside_the_usage_wait_after_a_switch_away_waits_it_out() {
         .iter()
         .filter(|p| p.starts_with("GET /api/oauth/usage"))
         .count();
-    assert_eq!(usage_polls, 1, "/usage is not asked during its wait: {seen:?}");
-    assert_eq!(probes_sent(&seen), 1, "no probe for an account no longer active: {seen:?}");
+    assert_eq!(
+        usage_polls, 1,
+        "/usage is not asked during its wait: {seen:?}"
+    );
+    assert_eq!(
+        probes_sent(&seen),
+        1,
+        "no probe for an account no longer active: {seen:?}"
+    );
+}
+
+/// A forgotten OAuth login drops the profile's `/usage` wait with its other
+/// name-keyed entries (streak, cadence, reading). The next login is a new
+/// pair, maybe another account: it must ask `/usage` at its first slot, not
+/// wait out a refusal the old pair earned while holding no reading to probe
+/// from (review of 85212675, finding 1).
+#[test]
+fn forgetting_the_oauth_login_drops_the_usage_wait() {
+    let _home = crate::testutil::HomeSandbox::new();
+    crate::usage::register_memory_stores();
+    let stores = crate::usage::MemoryStores::empty_for_test();
+    let name = crate::profile::ProfileName::from("wait-forget");
+    super::set_usage_wait_until(
+        &name,
+        Some(super::now_ms().saturating_add(super::MAX_RETRY_AFTER_MS)),
+    );
+    assert!(
+        super::usage_wait_until(&name).is_some(),
+        "the wait is set before the forget"
+    );
+
+    crate::usage::forget_memory(&stores, &name, crate::usage::Half::OAuth);
+
+    assert_eq!(
+        super::usage_wait_until(&name),
+        None,
+        "the forget clears the wait with the rest of the login's state"
+    );
 }

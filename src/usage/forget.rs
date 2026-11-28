@@ -25,8 +25,8 @@ use crate::providers::Provider;
 use super::scheduler::{
     KickBlocks, LastFetchedAt, NextRefreshPerProfile, PollStreaks, StatusStore,
     SuppressedAuthExpiredStore, ThirdPartyBroken, ThirdPartyStatusStore, ThirdPartyStreaks,
-    ThirdPartyUsageStore, UsageStore, WeeklyResetKicks, forget_codex_polled, seed_codex_name,
-    seed_third_party_name, third_party_credentialed_fields, try_seed_cache,
+    ThirdPartyUsageStore, UsageStore, WeeklyResetKicks, forget_codex_polled, forget_usage_wait,
+    seed_codex_name, seed_third_party_name, third_party_credentialed_fields, try_seed_cache,
 };
 use super::{AutoStartQueueState, FetchLeg, forget_profile_memo, now_ms};
 
@@ -1178,6 +1178,7 @@ fn clear_memory(stores: &MemoryStores, name: &ProfileName, half: Half) {
                 .remove(name);
             super::forget_election_failures(&stores.auto_start_queue, name);
             forget_profile_memo(name);
+            forget_usage_wait(name);
         }
         Half::ThirdParty => {
             remove_name_entry(&stores.third_party_usage, name);

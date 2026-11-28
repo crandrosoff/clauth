@@ -2957,6 +2957,13 @@ fn usage_wait_until(name: &ProfileName) -> Option<u64> {
         .and_then(|m| m.get(name.as_str()).copied())
 }
 
+/// Drop `name`'s `/usage` wait: the credential forget clears it with the
+/// login's other name-keyed state, so a new pair asks `/usage` at its first
+/// slot instead of waiting out a refusal the old pair earned.
+pub(crate) fn forget_usage_wait(name: &ProfileName) {
+    set_usage_wait_until(name, None);
+}
+
 fn set_usage_wait_until(name: &ProfileName, until: Option<u64>) {
     if let Ok(mut m) = USAGE_WAIT_UNTIL.lock() {
         match until {
@@ -2990,7 +2997,13 @@ fn reading_during_usage_wait(
         return None;
     }
     if entry.auth_broken
-        || proactive_rotation_due(true, false, entry.access_expires_at, now as i64, interval_ms)
+        || proactive_rotation_due(
+            true,
+            false,
+            entry.access_expires_at,
+            now as i64,
+            interval_ms,
+        )
     {
         return None;
     }
