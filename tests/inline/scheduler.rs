@@ -1038,6 +1038,7 @@ fn apply_outcome_records_the_ladder_it_baked_for_the_clamp_to_compose_on() {
         from_fetch: false,
         from_headers: false,
         usage_rate_limited: false,
+        usage_skipped: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -1810,6 +1811,7 @@ fn failed_unmask_outcome_defers_and_streaks_like_a_429() {
         from_fetch: false,
         from_headers: false,
         usage_rate_limited: false,
+        usage_skipped: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -2000,6 +2002,7 @@ fn cached_fallback_does_not_clobber_store() {
             from_fetch: false,
             from_headers: false,
             usage_rate_limited: false,
+            usage_skipped: false,
             refresh_failed: false,
             login_gone: false,
             plan_override: None,
@@ -2043,6 +2046,7 @@ fn cached_fallback_does_not_clobber_store() {
             from_fetch: false,
             from_headers: false,
             usage_rate_limited: false,
+            usage_skipped: false,
             refresh_failed: false,
             login_gone: false,
             plan_override: None,
@@ -2393,6 +2397,7 @@ fn fresh_body_stamps_fetched_at_and_reads_not_stale() {
             from_fetch: true,
             from_headers: false,
             usage_rate_limited: false,
+            usage_skipped: false,
             refresh_failed: false,
             login_gone: false,
             plan_override: None,
@@ -3605,6 +3610,7 @@ fn apply_outcome_marks_the_weekly_reset_re_test() {
         from_fetch: true,
         from_headers: false,
         usage_rate_limited: false,
+        usage_skipped: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -4001,6 +4007,7 @@ fn drain_arms_the_weekly_reset_mark_only_for_opted_in_profiles() {
         from_fetch: true,
         from_headers: false,
         usage_rate_limited: false,
+        usage_skipped: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -12822,6 +12829,7 @@ fn retry_after_defers_next_fetch_slot() {
         from_fetch: false,
         from_headers: false,
         usage_rate_limited: false,
+        usage_skipped: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -13003,6 +13011,7 @@ fn consecutive_rate_limits_back_off_exponentially() {
         from_fetch,
         from_headers: false,
         usage_rate_limited: false,
+        usage_skipped: false,
         retry_after: None,
         oauth_identity: crate::usage::OAuthIdentity::default(),
         sent_access_token: String::new(),
@@ -13112,6 +13121,7 @@ fn hint_present_429s_still_ride_the_streak_ladder() {
         from_fetch: false,
         from_headers: false,
         usage_rate_limited: false,
+        usage_skipped: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -13183,6 +13193,7 @@ fn transient_errors_preserve_rate_limit_streak() {
         from_fetch: false,
         from_headers: false,
         usage_rate_limited: false,
+        usage_skipped: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -16872,6 +16883,7 @@ fn apply_outcome_threads_is_active_into_the_deferral() {
         from_fetch: false,
         from_headers: false,
         usage_rate_limited: false,
+        usage_skipped: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -16996,6 +17008,7 @@ fn cached_outcome(name: &str) -> super::FetchOutcome {
         from_fetch: false,
         from_headers: false,
         usage_rate_limited: false,
+        usage_skipped: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -31332,6 +31345,7 @@ fn land_reading_after_a_reset(name: &str, reading: crate::usage::UsageInfo, fres
         from_fetch: fresh,
         from_headers: false,
         usage_rate_limited: false,
+        usage_skipped: false,
         refresh_failed: false,
         login_gone: false,
         plan_override: None,
@@ -31998,4 +32012,165 @@ fn probe_admitted_sends_only_what_the_late_check_admits() {
     assert!(admitted.is_some(), "an admitted probe answers");
     let seen = server.join().expect("listener");
     assert_eq!(probes_sent(&seen), 1, "only the admitted probe was sent: {seen:?}");
+}
+
+/// The 2026-11-28 replay: `/usage` 429s the busy active account with a long
+/// `retry-after`, and its sessions burn 15% of the 5h window every 15 minutes.
+/// Tied to the refused poll, the probe waited out the same 15-minute clamp, so
+/// the readings went 63%, 78%, 93% and the account hit its limit between two
+/// of them with no switch. The `/usage` wait governs `/usage` alone: while it
+/// runs, the active account's next slot comes at the normal cadence and reads
+/// the headers without asking `/usage` again, and the skipped poll adds
+/// nothing to the `/usage` streak.
+#[test]
+fn run_fetch_probes_at_cadence_while_usage_waits_out_its_lockout() {
+    let home = crate::testutil::HomeSandbox::new();
+    crate::testutil::register_names(&["a"]);
+    let now = crate::usage::now_epoch_secs();
+    let reset = now + 6_073;
+    let weekly_reset = now + 383_473;
+    let limiter = crate::testutil::window_exhaustion_429_headers(reset, weekly_reset);
+    let (base, server) = crate::testutil::serve_endpoints_raw_with_headers(4, move |path, _| {
+        if path.starts_with("/v1/messages") {
+            (429, limiter.clone(), String::new())
+        } else if path.starts_with("/api/oauth/usage") {
+            (
+                429,
+                vec![("retry-after".to_string(), "3600".to_string())],
+                r#"{"error":{"type":"rate_limit_error"}}"#.to_string(),
+            )
+        } else if path.starts_with("/api/oauth/profile") {
+            (503, Vec::new(), "{}".to_string())
+        } else {
+            (404, Vec::new(), "{}".to_string())
+        }
+    });
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let rig = HeaderFallbackRig::new(header_fallback_prev(reset, weekly_reset), true);
+    let status: super::StatusStore = Arc::new(RankedMutex::new(HashMap::new()));
+    let last_fetched: super::LastFetchedAt = Arc::new(RankedMutex::new(HashMap::new()));
+    let land = |outcome| {
+        super::apply_outcome(
+            outcome,
+            &rig.store,
+            &status,
+            &last_fetched,
+            &rig.streaks,
+            REFRESH_INTERVAL_MS,
+            true,
+            false,
+            &rig.weekly_reset_kicks,
+        )
+        .expect("landing stamps the next slot")
+    };
+
+    let first = rig.fetch();
+    assert!(first.from_headers, "the refused poll lands a header reading");
+    let landed_at = crate::usage::now_ms();
+    let stamp = land(first);
+    // The slot falls due at `stamp + interval`; the per-profile spread adds
+    // under a quarter interval. The /usage wait would put it ~14 minutes out.
+    assert!(
+        stamp.as_millis() <= landed_at + REFRESH_INTERVAL_MS / 4 + 1_000,
+        "the next reading comes at the normal cadence, not after the /usage wait: \
+         stamp {} is {} ms past the landing",
+        stamp.as_millis(),
+        stamp.as_millis().saturating_sub(landed_at)
+    );
+
+    let second = rig.fetch();
+    assert!(
+        second.from_fetch && second.from_headers,
+        "the next slot reads the headers again"
+    );
+    land(second);
+    assert_eq!(
+        rig.streaks
+            .lock()
+            .unwrap()
+            .get("a")
+            .map(|c| c.rate_limit),
+        Some(1),
+        "a skipped /usage poll adds nothing to its streak"
+    );
+
+    let seen = server.join().expect("listener");
+    let usage_polls = seen
+        .iter()
+        .filter(|p| p.starts_with("GET /api/oauth/usage"))
+        .count();
+    assert_eq!(usage_polls, 1, "/usage is asked once, during its wait never: {seen:?}");
+    assert_eq!(probes_sent(&seen), 2, "one probe per slot: {seen:?}");
+}
+
+/// Switched away while the `/usage` wait runs: the account no longer gets the
+/// cadence probe, and its slot does not ask `/usage` either. It returns to the
+/// slot the refused poll's wait set, as before any header reading.
+#[test]
+fn a_slot_inside_the_usage_wait_after_a_switch_away_waits_it_out() {
+    let home = crate::testutil::HomeSandbox::new();
+    crate::testutil::register_names(&["a"]);
+    let now = crate::usage::now_epoch_secs();
+    let reset = now + 6_073;
+    let weekly_reset = now + 383_473;
+    let limiter = crate::testutil::window_exhaustion_429_headers(reset, weekly_reset);
+    let (base, server) = crate::testutil::serve_endpoints_raw_with_headers(4, move |path, _| {
+        if path.starts_with("/v1/messages") {
+            (429, limiter.clone(), String::new())
+        } else if path.starts_with("/api/oauth/usage") {
+            (
+                429,
+                vec![("retry-after".to_string(), "3600".to_string())],
+                r#"{"error":{"type":"rate_limit_error"}}"#.to_string(),
+            )
+        } else if path.starts_with("/api/oauth/profile") {
+            (503, Vec::new(), "{}".to_string())
+        } else {
+            (404, Vec::new(), "{}".to_string())
+        }
+    });
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let rig = HeaderFallbackRig::new(header_fallback_prev(reset, weekly_reset), true);
+    let status: super::StatusStore = Arc::new(RankedMutex::new(HashMap::new()));
+    let last_fetched: super::LastFetchedAt = Arc::new(RankedMutex::new(HashMap::new()));
+    let land = |outcome, active| {
+        super::apply_outcome(
+            outcome,
+            &rig.store,
+            &status,
+            &last_fetched,
+            &rig.streaks,
+            REFRESH_INTERVAL_MS,
+            active,
+            false,
+            &rig.weekly_reset_kicks,
+        )
+        .expect("landing stamps the next slot")
+    };
+
+    let first_landed_at = crate::usage::now_ms();
+    land(rig.fetch(), true);
+    rig.config.lock().unwrap().state.active_profile = None;
+
+    let second = rig.fetch();
+    assert!(
+        !second.from_fetch && second.usage_skipped,
+        "no longer active, the slot keeps the cached bail and skips /usage"
+    );
+    let stamp = land(second, false);
+    // The refused poll's wait: its 3600 s hint, clamped to 15 minutes.
+    let wait_end = first_landed_at + super::MAX_RETRY_AFTER_MS;
+    let due = stamp.as_millis() + REFRESH_INTERVAL_MS;
+    assert!(
+        due + 5_000 >= wait_end && due <= wait_end + REFRESH_INTERVAL_MS / 4 + 5_000,
+        "the slot returns to the /usage wait's end: due {due}, wait end {wait_end}"
+    );
+
+    let seen = server.join().expect("listener");
+    let usage_polls = seen
+        .iter()
+        .filter(|p| p.starts_with("GET /api/oauth/usage"))
+        .count();
+    assert_eq!(usage_polls, 1, "/usage is not asked during its wait: {seen:?}");
+    assert_eq!(probes_sent(&seen), 1, "no probe for an account no longer active: {seen:?}");
 }

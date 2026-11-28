@@ -1710,6 +1710,10 @@ struct FetchOutcome {
     /// streak and the next-slot deferral still count the `/usage` 429, so the
     /// endpoint keeps its back-off ladder.
     usage_rate_limited: bool,
+    /// The slot skipped `/usage` because the wait an earlier refused poll set
+    /// still runs ([`reading_during_usage_wait`]). No `/usage` request went
+    /// out, so [`apply_outcome`] leaves its streak alone.
+    usage_skipped: bool,
     /// Server `retry-after` hint from a 429; [`apply_outcome`] turns it into a
     /// deferred next-fetch slot for this profile.
     retry_after: Option<Duration>,
@@ -1758,6 +1762,7 @@ impl FetchOutcome {
             from_fetch: true,
             from_headers: false,
             usage_rate_limited: false,
+            usage_skipped: false,
             retry_after: None,
             refresh_failed: false,
             login_gone: false,
@@ -1819,6 +1824,7 @@ impl FetchOutcome {
             from_fetch: false,
             from_headers: false,
             usage_rate_limited: false,
+            usage_skipped: false,
             retry_after,
             refresh_failed: false,
             login_gone: false,
@@ -2900,6 +2906,17 @@ fn run_fetch_flagged(
             .with_login_gone();
     }
 
+    if let Some(outcome) = reading_during_usage_wait(
+        config,
+        &entry,
+        store,
+        kick_rotated.clone(),
+        interval_ms,
+        shutting_down,
+    ) {
+        return outcome;
+    }
+
     // Prior plan for the TTL'd `/profile` policy, read from the live store and
     // released before the fetch so no lock is held across HTTP.
     let prev_plan = store
@@ -2923,6 +2940,67 @@ fn run_fetch_flagged(
 /// lands after the reset opens the next window.
 const HEADER_PROBE_RESET_MARGIN_SECS: i64 = 300;
 
+/// When `/usage` may next be asked, per profile, in epoch ms: set when a header
+/// reading stood in for a refused poll, at the instant that poll's wait would
+/// have put the next slot. Until then the slot skips `/usage` and probes
+/// ([`reading_during_usage_wait`]), so a fast-burning active account gets a
+/// reading every cadence instead of one per `/usage` wait (2026-11-28: three
+/// readings 15 minutes apart, 63% → 78% → 93%, and the limit hit between two).
+/// Process memory only: a restart forgets it and asks `/usage` once.
+static USAGE_WAIT_UNTIL: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn usage_wait_until(name: &ProfileName) -> Option<u64> {
+    USAGE_WAIT_UNTIL
+        .lock()
+        .ok()
+        .and_then(|m| m.get(name.as_str()).copied())
+}
+
+fn set_usage_wait_until(name: &ProfileName, until: Option<u64>) {
+    if let Ok(mut m) = USAGE_WAIT_UNTIL.lock() {
+        match until {
+            Some(at) => {
+                m.insert(name.to_string(), at);
+            }
+            None => {
+                m.remove(name.as_str());
+            }
+        }
+    }
+}
+
+/// A slot that falls inside the `/usage` wait a refused poll set: read the
+/// headers without asking `/usage`, which would only refuse again and count
+/// the refusal in its window. `None` sends the slot down the normal fetch:
+/// no wait runs, or the token is due a rotation, which only the normal fetch
+/// performs. Every other case returns an outcome marked `usage_skipped`: a
+/// header reading, or the cached bail when [`header_reading_over_429`]
+/// declines (not active, a lapsed or idle window, a limiter verdict).
+fn reading_during_usage_wait(
+    config: &crate::profile::ConfigHandle,
+    entry: &TokenEntry,
+    store: &UsageStore,
+    rotated: Option<RotatedTokens>,
+    interval_ms: u64,
+    shutting_down: &AtomicBool,
+) -> Option<FetchOutcome> {
+    let now = now_ms();
+    if !usage_wait_until(&entry.name).is_some_and(|until| now < until) {
+        return None;
+    }
+    if entry.auth_broken
+        || proactive_rotation_due(true, false, entry.access_expires_at, now as i64, interval_ms)
+    {
+        return None;
+    }
+    let mut bail = FetchOutcome::cached(&entry.name, FetchStatus::RateLimited, rotated, None);
+    bail.usage_skipped = true;
+    let mut outcome = header_reading_over_429(config, entry, store, bail, shutting_down);
+    outcome.usage_skipped = true;
+    Some(outcome)
+}
+
 /// While `/usage` refuses the active pair account, read its windows off one messages
 /// request's `anthropic-ratelimit-unified-*` headers instead (#193). The busy
 /// active account is the one `/usage` locks out, for an hour or more, while
@@ -2937,8 +3015,10 @@ const HEADER_PROBE_RESET_MARGIN_SECS: i64 = 300;
 /// the 5h and 7d windows and keeps the rest of the last body (plan, per-model
 /// weeks, spend), which the headers do not carry and which stay as old as
 /// that body. The `/usage` 429's wait and streak still govern the next
-/// `/usage` poll, so the probe runs at most once per refused poll. The
-/// probe's own `retry-after` is the messages limiter's and is dropped.
+/// `/usage` poll. While that wait runs, the active account's slots come at
+/// the normal cadence and probe without asking `/usage`
+/// ([`reading_during_usage_wait`]). The probe's own `retry-after` is the
+/// messages limiter's and is dropped.
 fn header_reading_over_429(
     config: &crate::profile::ConfigHandle,
     entry: &TokenEntry,
@@ -3448,25 +3528,59 @@ fn apply_outcome_flagged(
     // `now + retry_after` (capped); a 429 with no hint backs off exponentially by
     // the consecutive-429 count; everything else keeps the cadence. Live fetches
     // also get a per-profile spread so two profiles don't fall due on the same tick.
-    let streak_status = if outcome.usage_rate_limited {
-        FetchStatus::RateLimited
+    let defer = if outcome.usage_skipped {
+        // No `/usage` request went out, so its streak stays as it is. A header
+        // reading for the active account keeps the cadence. Anything else (the
+        // probe declined, or a switch landed while it was out) waits out the
+        // rest of the `/usage` wait, as the slot did before this reading.
+        if outcome.from_fetch && is_active {
+            IntervalMs::from_millis(0)
+        } else {
+            let until = usage_wait_until(&outcome.name).unwrap_or(0);
+            IntervalMs::from_millis(
+                until
+                    .saturating_sub(now.as_millis())
+                    .saturating_sub(interval_ms),
+            )
+        }
     } else {
-        outcome.status
+        let streak_status = if outcome.usage_rate_limited {
+            FetchStatus::RateLimited
+        } else {
+            outcome.status
+        };
+        let rate_limited = matches!(streak_status, FetchStatus::RateLimited);
+        let counts = update_streaks(
+            streaks,
+            &outcome.name,
+            streak_status,
+            outcome.refresh_failed,
+        );
+        let usage_defer = next_slot_deferral(
+            rate_limited,
+            outcome.retry_after,
+            counts.rate_limit,
+            interval_ms,
+            is_active,
+        );
+        if outcome.usage_rate_limited && is_active {
+            // A header reading stood in for this refused poll. The refusal's
+            // wait now governs `/usage` alone: remember where it would have
+            // put the next slot, and keep the cadence for the readings.
+            set_usage_wait_until(
+                &outcome.name,
+                Some(
+                    now.as_millis()
+                        .saturating_add(interval_ms)
+                        .saturating_add(usage_defer.as_millis()),
+                ),
+            );
+            IntervalMs::from_millis(0)
+        } else {
+            set_usage_wait_until(&outcome.name, None);
+            usage_defer
+        }
     };
-    let rate_limited = matches!(streak_status, FetchStatus::RateLimited);
-    let counts = update_streaks(
-        streaks,
-        &outcome.name,
-        streak_status,
-        outcome.refresh_failed,
-    );
-    let defer = next_slot_deferral(
-        rate_limited,
-        outcome.retry_after,
-        counts.rate_limit,
-        interval_ms,
-        is_active,
-    );
     let spread = if outcome.from_fetch {
         deadline_spread(&outcome.name, now, interval_ms)
     } else {
