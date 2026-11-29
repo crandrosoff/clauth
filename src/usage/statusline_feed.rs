@@ -1,0 +1,307 @@
+//! The status-line feed: usage read off Claude Code's own status line.
+//!
+//! After each reply, Claude Code hands its `statusLine` command a JSON object
+//! on stdin whose `rate_limits` holds the 5h and 7d windows of the account
+//! that served the reply (`used_percentage` 0-100, `resets_at` epoch seconds).
+//! Measured 2026-11-28 on Claude Code 2.1.332, Team plan: absent before the
+//! session's first reply, present on every run after it. The status-line
+//! script pipes that object to `clauth statusline-feed` ([`run`]), which saves
+//! it at `~/.clauth/statusline/<session id>.json`.
+//!
+//! The scheduler reads it ([`newest_matching`]) only where it would otherwise
+//! send its header probe: the active account, `/usage` refusing. A feed
+//! reading costs no request, so it opens no window and reads an account whose
+//! last `/usage` body said 0%, which the probe may not touch (#110).
+//!
+//! A reading names no account. It is matched to one by its 7d reset, which
+//! differs per account by hours: within [`MATCH_TOLERANCE_SECS`] of the
+//! account's stored 7d reset, and of no other account's. A session that
+//! followed a switch therefore never lands its reading on the wrong account.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// The stdin ceiling: the status-line object is a few KB.
+const MAX_PAYLOAD_BYTES: u64 = 256 * 1024;
+
+/// How old a saved reading may be and still stand in for a `/usage` poll. The
+/// status line runs on replies, so a busy account refreshes it constantly; an
+/// older one means the sessions went quiet and the probe path takes over.
+pub(crate) const FEED_MAX_AGE_SECS: i64 = 300;
+
+/// How far a reading's 7d reset may sit from an account's stored one and still
+/// be that account's. Accounts' weekly resets differ by hours; the status line
+/// and `/usage` differ by under a second for the same account.
+pub(crate) const MATCH_TOLERANCE_SECS: i64 = 600;
+
+/// Saved readings older than this are removed on a scan: one file per session,
+/// and sessions end.
+const REAP_AFTER_SECS: i64 = 86_400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct FeedWindow {
+    pub(crate) used_percentage: f64,
+    pub(crate) resets_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct FeedReading {
+    pub(crate) observed_at: i64,
+    pub(crate) five_hour: FeedWindow,
+    pub(crate) seven_day: FeedWindow,
+}
+
+/// The session id and reading in one status-line object. `None` without both
+/// windows, with a value out of range, or with a session id that is not a
+/// plain file name.
+pub(crate) fn parse_payload(input: &str, now: i64) -> Option<(String, FeedReading)> {
+    let v: serde_json::Value = serde_json::from_str(input).ok()?;
+    let sid = v.get("session_id")?.as_str()?;
+    if sid.is_empty()
+        || sid.len() > 128
+        || !sid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    let limits = v.get("rate_limits")?;
+    let window = |key: &str| -> Option<FeedWindow> {
+        let w = limits.get(key)?;
+        let used = w.get("used_percentage")?.as_f64()?;
+        let resets_at = w.get("resets_at")?.as_i64()?;
+        ((0.0..=100.0).contains(&used) && resets_at > 0).then_some(FeedWindow {
+            used_percentage: used,
+            resets_at,
+        })
+    };
+    Some((
+        sid.to_string(),
+        FeedReading {
+            observed_at: now,
+            five_hour: window("five_hour")?,
+            seven_day: window("seven_day")?,
+        },
+    ))
+}
+
+pub(crate) fn feed_dir() -> Option<PathBuf> {
+    crate::profile::clauth_dir()
+        .ok()
+        .map(|d| d.join("statusline"))
+}
+
+/// Save `input`'s reading under `dir`. Silent: a status line has no use for an
+/// error, and a missed reading is replaced by the next reply's.
+pub(crate) fn save_in(dir: &Path, input: &str, now: i64) -> Option<PathBuf> {
+    let (sid, reading) = parse_payload(input, now)?;
+    std::fs::create_dir_all(dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(format!("{sid}.json"));
+    let body = serde_json::to_vec(&reading).ok()?;
+    crate::profile::atomic_write_600(&path, body).ok()?;
+    Some(path)
+}
+
+/// `clauth statusline-feed`: read the status-line object on stdin and save its
+/// reading. Prints nothing and always succeeds.
+pub(crate) fn run() -> anyhow::Result<()> {
+    let mut input = String::new();
+    let _ = std::io::stdin()
+        .take(MAX_PAYLOAD_BYTES)
+        .read_to_string(&mut input);
+    if let Some(dir) = feed_dir() {
+        let _ = save_in(&dir, &input, crate::usage::now_epoch_secs());
+    }
+    Ok(())
+}
+
+/// The newest reading under `dir` that belongs to the account whose stored 7d
+/// reset is `seven_day_reset`: observed within [`FEED_MAX_AGE_SECS`] and not
+/// ahead of `now`, both windows still open, its 7d reset within
+/// [`MATCH_TOLERANCE_SECS`] of `seven_day_reset` and of none of `others` (the
+/// other accounts' stored 7d resets). Removes readings older than a day.
+pub(crate) fn newest_matching(
+    dir: &Path,
+    seven_day_reset: i64,
+    others: &[i64],
+    now: i64,
+) -> Option<FeedReading> {
+    let near = |a: i64, b: i64| (a - b).abs() <= MATCH_TOLERANCE_SECS;
+    let mut best: Option<FeedReading> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let reading = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<FeedReading>(&b).ok());
+        let Some(r) = reading else {
+            let old = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() as i64 > REAP_AFTER_SECS);
+            if old {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        };
+        if now - r.observed_at > REAP_AFTER_SECS {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if now - r.observed_at > FEED_MAX_AGE_SECS
+            || r.observed_at > now
+            || r.five_hour.resets_at <= now
+            || r.seven_day.resets_at <= now
+            || !near(r.seven_day.resets_at, seven_day_reset)
+            || others.iter().any(|o| near(r.seven_day.resets_at, *o))
+        {
+            continue;
+        }
+        if best.is_none_or(|b| r.observed_at > b.observed_at) {
+            best = Some(r);
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload(sid: &str, five: (f64, i64), seven: (f64, i64)) -> String {
+        format!(
+            r#"{{"session_id":"{sid}","model":{{"id":"claude-opus-5-5"}},"rate_limits":{{"five_hour":{{"used_percentage":{},"resets_at":{}}},"seven_day":{{"used_percentage":{},"resets_at":{}}}}}}}"#,
+            five.0, five.1, seven.0, seven.1
+        )
+    }
+
+    fn scratch() -> tempfile::TempDir {
+        tempfile::tempdir().expect("tempdir")
+    }
+
+    #[test]
+    fn a_status_line_object_with_both_windows_parses() {
+        let now = 1_795_900_000;
+        let (sid, r) = parse_payload(
+            &payload("ab-12_c", (40.0, now + 10_800), (24.0, now + 300_000)),
+            now,
+        )
+        .expect("parses");
+        assert_eq!(sid, "ab-12_c");
+        assert_eq!(r.observed_at, now);
+        assert_eq!(r.five_hour.used_percentage, 40.0);
+        assert_eq!(r.seven_day.resets_at, now + 300_000);
+    }
+
+    #[test]
+    fn an_object_before_the_first_reply_or_with_a_bad_value_is_refused() {
+        let now = 1_795_900_000;
+        assert!(parse_payload(r#"{"session_id":"a","model":{}}"#, now).is_none());
+        assert!(
+            parse_payload(
+                r#"{"session_id":"a","rate_limits":{"five_hour":{"used_percentage":4,"resets_at":9}}}"#,
+                now
+            )
+            .is_none(),
+            "a reading without its 7d window cannot be matched to an account"
+        );
+        assert!(parse_payload(&payload("a", (140.0, 9), (1.0, 9)), now).is_none());
+        assert!(parse_payload(&payload("../x", (1.0, 9), (1.0, 9)), now).is_none());
+        assert!(parse_payload("not json", now).is_none());
+    }
+
+    #[test]
+    fn the_newest_reading_of_the_matching_account_wins() {
+        let dir = scratch();
+        let now = 1_795_900_000;
+        let week = now + 300_000;
+        save_in(
+            dir.path(),
+            &payload("s1", (30.0, now + 9_000), (20.0, week)),
+            now - 100,
+        )
+        .unwrap();
+        save_in(
+            dir.path(),
+            &payload("s2", (41.0, now + 9_000), (24.0, week + 1)),
+            now - 10,
+        )
+        .unwrap();
+        // Another account's session, newer still.
+        save_in(
+            dir.path(),
+            &payload("s3", (90.0, now + 9_000), (80.0, week + 50_000)),
+            now - 1,
+        )
+        .unwrap();
+        let r = newest_matching(dir.path(), week, &[week + 50_000], now).expect("match");
+        assert_eq!(r.five_hour.used_percentage, 41.0);
+        assert_eq!(r.observed_at, now - 10);
+    }
+
+    #[test]
+    fn a_stale_ambiguous_or_lapsed_reading_is_skipped() {
+        let dir = scratch();
+        let now = 1_795_900_000;
+        let week = now + 300_000;
+        save_in(
+            dir.path(),
+            &payload("old", (30.0, now + 9_000), (20.0, week)),
+            now - FEED_MAX_AGE_SECS - 1,
+        )
+        .unwrap();
+        assert!(
+            newest_matching(dir.path(), week, &[], now).is_none(),
+            "stale"
+        );
+        save_in(
+            dir.path(),
+            &payload("amb", (30.0, now + 9_000), (20.0, week)),
+            now - 5,
+        )
+        .unwrap();
+        assert!(
+            newest_matching(dir.path(), week, &[week + 120], now).is_none(),
+            "two accounts share the reset hour: no attribution"
+        );
+        save_in(
+            dir.path(),
+            &payload("amb", (30.0, now - 1), (20.0, week)),
+            now - 5,
+        )
+        .unwrap();
+        assert!(
+            newest_matching(dir.path(), week, &[], now).is_none(),
+            "5h lapsed"
+        );
+        assert!(
+            newest_matching(dir.path(), week + 3_600, &[], now).is_none(),
+            "no match"
+        );
+    }
+
+    #[test]
+    fn a_day_old_reading_is_removed() {
+        let dir = scratch();
+        let now = 1_795_900_000;
+        let p = save_in(
+            dir.path(),
+            &payload("gone", (1.0, now + 9), (1.0, now + 99)),
+            now - REAP_AFTER_SECS - 1,
+        )
+        .unwrap();
+        assert!(newest_matching(dir.path(), now + 99, &[], now).is_none());
+        assert!(!p.exists(), "reaped");
+    }
+}

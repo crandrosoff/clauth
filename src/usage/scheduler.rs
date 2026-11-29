@@ -1749,6 +1749,10 @@ struct FetchOutcome {
     /// The `/profile` ride-along re-anchored the stored login to another account
     /// (A→B): the drain forgets the old account's memory after the hold.
     reanchored: bool,
+    /// When a status-line reading was observed, in epoch seconds, for an
+    /// outcome built from one ([`feed_reading_over_429`]). `None` for every
+    /// other source, whose reading is as old as its landing.
+    observed_at: Option<i64>,
 }
 
 impl FetchOutcome {
@@ -1773,6 +1777,7 @@ impl FetchOutcome {
             profile_wanted: false,
             profile_attempt_at: None,
             reanchored: false,
+            observed_at: None,
         }
     }
 
@@ -1835,6 +1840,7 @@ impl FetchOutcome {
             profile_wanted: false,
             profile_attempt_at: None,
             reanchored: false,
+            observed_at: None,
         }
     }
 
@@ -2957,11 +2963,123 @@ fn usage_wait_until(name: &ProfileName) -> Option<u64> {
         .and_then(|m| m.get(name.as_str()).copied())
 }
 
-/// Drop `name`'s `/usage` wait: the credential forget clears it with the
-/// login's other name-keyed state, so a new pair asks `/usage` at its first
-/// slot instead of waiting out a refusal the old pair earned.
+/// When each profile's newest stored reading was observed, in epoch seconds:
+/// a live landing's own instant, or a status-line reading's observation. A
+/// status-line reading lands only when it is newer
+/// ([`feed_reading_over_429`]), so an old one is never stamped fresh again
+/// and never replaces a newer `/usage` or probe reading. Process memory only:
+/// a restart forgets it, and the first feed reading after it may land.
+static LAST_OBSERVED_AT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, i64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn last_observed_at(name: &ProfileName) -> Option<i64> {
+    LAST_OBSERVED_AT
+        .lock()
+        .ok()
+        .and_then(|m| m.get(name.as_str()).copied())
+}
+
+fn note_observed_at(name: &ProfileName, at: Option<i64>) {
+    if let Ok(mut m) = LAST_OBSERVED_AT.lock() {
+        match at {
+            Some(secs) => {
+                m.insert(name.to_string(), secs);
+            }
+            None => {
+                m.remove(name.as_str());
+            }
+        }
+    }
+}
+
+/// Drop `name`'s `/usage` wait and its last observation: the credential
+/// forget clears them with the login's other name-keyed state, so a new pair
+/// asks `/usage` at its first slot instead of waiting out a refusal the old
+/// pair earned.
 pub(crate) fn forget_usage_wait(name: &ProfileName) {
     set_usage_wait_until(name, None);
+    note_observed_at(name, None);
+}
+
+/// The active account's newest status-line reading, standing in for the
+/// probe while `/usage` refuses it ([`crate::usage::statusline_feed`]), as a
+/// live outcome over the stored `reading`. It costs no request, so unlike the
+/// probe it needs no open window: it reads an account whose last `/usage`
+/// body said 0% while its sessions filled the window (2026-11-28).
+fn feed_reading_over_429(
+    reading: &UsageInfo,
+    outcome: FetchOutcome,
+    feed: crate::usage::statusline_feed::FeedReading,
+) -> FetchOutcome {
+    let window = |w: crate::usage::statusline_feed::FeedWindow| UsageWindow {
+        utilization: w.used_percentage,
+        resets_at: Some(crate::usage::epoch_secs_to_iso(w.resets_at)),
+    };
+    let mut live = live_from_header_windows(
+        reading.clone(),
+        outcome,
+        Some(window(feed.five_hour)),
+        Some(window(feed.seven_day)),
+    );
+    live.observed_at = Some(feed.observed_at);
+    live
+}
+
+/// The feed reading [`feed_reading_over_429`] may land: this account's, matched
+/// by its stored 7d reset so a reading of any other account never lands here,
+/// and newer than its last stored observation, so one reading lands once.
+fn newest_feed_reading(
+    entry: &TokenEntry,
+    store: &UsageStore,
+    reading: &UsageInfo,
+    now_secs: i64,
+) -> Option<crate::usage::statusline_feed::FeedReading> {
+    let reset_of = |info: &UsageInfo| {
+        info.seven_day
+            .as_ref()
+            .and_then(|w| w.resets_at.as_deref())
+            .and_then(iso_to_epoch_secs)
+    };
+    let week = reset_of(reading)?;
+    let others: Vec<i64> = store
+        .lock()
+        .ok()?
+        .iter()
+        .filter(|(name, _)| name.as_str() != entry.name.as_str())
+        .filter_map(|(_, info)| reset_of(info))
+        .collect();
+    let dir = crate::usage::statusline_feed::feed_dir()?;
+    let feed = crate::usage::statusline_feed::newest_matching(&dir, week, &others, now_secs)?;
+    if last_observed_at(&entry.name).is_some_and(|at| feed.observed_at <= at) {
+        return None;
+    }
+    Some(feed)
+}
+
+/// The stored `reading` with its 5h and 7d windows replaced by a header
+/// reading's (`seven_day` only when the headers carried one), as a live
+/// outcome that keeps the `/usage` 429's wait, streak and `/profile` decision.
+fn live_from_header_windows(
+    mut reading: UsageInfo,
+    outcome: FetchOutcome,
+    five_hour: Option<UsageWindow>,
+    seven_day: Option<UsageWindow>,
+) -> FetchOutcome {
+    reading.five_hour = five_hour;
+    if seven_day.is_some() {
+        reading.seven_day = seven_day;
+    }
+    // A `/profile` plan fetched despite the 429 is newer than the stored one.
+    if let Some(plan) = outcome.plan_override.clone() {
+        reading.plan = Some(plan);
+    }
+    let mut live = FetchOutcome::live(&outcome.name, reading, outcome.rotated).with_headers();
+    live.usage_rate_limited = true;
+    live.retry_after = outcome.retry_after;
+    live.refresh_failed = outcome.refresh_failed;
+    live.profile_wanted = outcome.profile_wanted;
+    live.profile_attempt_at = outcome.profile_attempt_at;
+    live
 }
 
 fn set_usage_wait_until(name: &ProfileName, until: Option<u64>) {
@@ -3058,13 +3176,16 @@ fn header_reading_over_429(
         return outcome;
     }
     let now_secs = now_epoch_secs();
-    let Some(mut reading) = store
+    let Some(reading) = store
         .lock()
         .ok()
         .and_then(|s| s.get(entry.name.as_str()).cloned())
     else {
         return outcome;
     };
+    if let Some(feed) = newest_feed_reading(entry, store, &reading, now_secs) {
+        return feed_reading_over_429(&reading, outcome, feed);
+    }
     // The probe is a messages request, which opens a 5h window (#110). Send it
     // only into a window already opened: an idle account shows 0% with a reset
     // ahead, a window nothing opened. The reset must also sit a margin ahead,
@@ -3117,21 +3238,7 @@ fn header_reading_over_429(
     {
         return outcome;
     }
-    reading.five_hour = info.five_hour;
-    if info.seven_day.is_some() {
-        reading.seven_day = info.seven_day;
-    }
-    // A `/profile` plan fetched despite the 429 is newer than the stored one.
-    if let Some(plan) = outcome.plan_override.clone() {
-        reading.plan = Some(plan);
-    }
-    let mut live = FetchOutcome::live(&entry.name, reading, outcome.rotated).with_headers();
-    live.usage_rate_limited = true;
-    live.retry_after = outcome.retry_after;
-    live.refresh_failed = outcome.refresh_failed;
-    live.profile_wanted = outcome.profile_wanted;
-    live.profile_attempt_at = outcome.profile_attempt_at;
-    live
+    live_from_header_windows(reading, outcome, info.five_hour, info.seven_day)
 }
 
 /// Clamp a NON-HINT extra deferral (ms) so the total gap `interval + extra`
@@ -3490,6 +3597,12 @@ fn apply_outcome_flagged(
                 // Cached only fills the store when no entry exists (cold start).
                 if is_fresh || !s.contains_key(outcome.name.as_str()) {
                     s.insert(outcome.name.to_string(), info.clone());
+                    if is_fresh {
+                        note_observed_at(
+                            &outcome.name,
+                            Some(outcome.observed_at.unwrap_or_else(now_epoch_secs)),
+                        );
+                    }
                 } else if let Some(plan) = &plan_refresh
                     && let Some(existing) = s.get_mut(outcome.name.as_str())
                 {

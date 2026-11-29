@@ -1052,6 +1052,7 @@ fn apply_outcome_records_the_ladder_it_baked_for_the_clamp_to_compose_on() {
         profile_wanted: false,
         profile_attempt_at: None,
         reanchored: false,
+        observed_at: None,
     };
     apply_outcome(
         outcome,
@@ -1825,6 +1826,7 @@ fn failed_unmask_outcome_defers_and_streaks_like_a_429() {
         profile_wanted: false,
         profile_attempt_at: None,
         reanchored: false,
+        observed_at: None,
     };
     let weekly_reset_kicks: super::WeeklyResetKicks = Arc::new(RankedMutex::new(HashSet::new()));
 
@@ -2016,6 +2018,7 @@ fn cached_fallback_does_not_clobber_store() {
             profile_wanted: false,
             profile_attempt_at: None,
             reanchored: false,
+            observed_at: None,
         },
         &store,
         &status,
@@ -2060,6 +2063,7 @@ fn cached_fallback_does_not_clobber_store() {
             profile_wanted: false,
             profile_attempt_at: None,
             reanchored: false,
+            observed_at: None,
         },
         &store,
         &status,
@@ -2411,6 +2415,7 @@ fn fresh_body_stamps_fetched_at_and_reads_not_stale() {
             profile_wanted: false,
             profile_attempt_at: None,
             reanchored: false,
+            observed_at: None,
         },
         &store,
         &status,
@@ -3624,6 +3629,7 @@ fn apply_outcome_marks_the_weekly_reset_re_test() {
         profile_wanted: false,
         profile_attempt_at: None,
         reanchored: false,
+        observed_at: None,
     };
 
     // The one shape that sets the mark: fresh, opted in, hard-cap rollover,
@@ -4018,6 +4024,7 @@ fn drain_arms_the_weekly_reset_mark_only_for_opted_in_profiles() {
         profile_wanted: false,
         profile_attempt_at: None,
         reanchored: false,
+        observed_at: None,
     };
     super::fetch_oauth_due_with(&state, vec![token("w")], REFRESH_INTERVAL_MS, run);
     assert!(
@@ -12843,6 +12850,7 @@ fn retry_after_defers_next_fetch_slot() {
         profile_wanted: false,
         profile_attempt_at: None,
         reanchored: false,
+        observed_at: None,
     };
     let stamp = |name: &str| {
         last_fetched
@@ -13022,6 +13030,7 @@ fn consecutive_rate_limits_back_off_exponentially() {
         profile_wanted: false,
         profile_attempt_at: None,
         reanchored: false,
+        observed_at: None,
     };
     let stamp = || {
         last_fetched
@@ -13135,6 +13144,7 @@ fn hint_present_429s_still_ride_the_streak_ladder() {
         profile_wanted: false,
         profile_attempt_at: None,
         reanchored: false,
+        observed_at: None,
     };
     let stamp = || {
         last_fetched
@@ -13207,6 +13217,7 @@ fn transient_errors_preserve_rate_limit_streak() {
         profile_wanted: false,
         profile_attempt_at: None,
         reanchored: false,
+        observed_at: None,
     };
     let apply = |kind: FetchStatus| {
         apply_outcome(
@@ -16897,6 +16908,7 @@ fn apply_outcome_threads_is_active_into_the_deferral() {
         profile_wanted: false,
         profile_attempt_at: None,
         reanchored: false,
+        observed_at: None,
     };
 
     let before = now_ms();
@@ -17019,6 +17031,7 @@ fn cached_outcome(name: &str) -> super::FetchOutcome {
         profile_wanted: false,
         profile_attempt_at: None,
         reanchored: false,
+        observed_at: None,
     }
 }
 
@@ -31356,6 +31369,7 @@ fn land_reading_after_a_reset(name: &str, reading: crate::usage::UsageInfo, fres
         profile_wanted: false,
         profile_attempt_at: None,
         reanchored: false,
+        observed_at: None,
     };
     super::apply_outcome_flagged(
         outcome,
@@ -32229,4 +32243,140 @@ fn forgetting_the_oauth_login_drops_the_usage_wait() {
         None,
         "the forget clears the wait with the rest of the login's state"
     );
+}
+
+/// Save one status-line reading in the sandbox's feed dir, observed `age`
+/// seconds before `now`.
+fn save_feed_reading(now: i64, age: i64, five: (f64, i64), seven: (f64, i64)) {
+    let dir = crate::usage::statusline_feed::feed_dir().expect("feed dir");
+    let body = format!(
+        r#"{{"session_id":"sess-1","rate_limits":{{"five_hour":{{"used_percentage":{},"resets_at":{}}},"seven_day":{{"used_percentage":{},"resets_at":{}}}}}}}"#,
+        five.0, five.1, seven.0, seven.1
+    );
+    crate::usage::statusline_feed::save_in(&dir, &body, now - age).expect("saved");
+}
+
+/// `/usage` 429s, the messages endpoint answers `messages_status`, `/profile` 503s.
+fn feed_server(
+    max_requests: usize,
+    messages_status: u16,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    crate::testutil::serve_endpoints_raw_with_headers(max_requests, move |path, _| {
+        if path.starts_with("/v1/messages") {
+            (messages_status, Vec::new(), "{}".to_string())
+        } else if path.starts_with("/api/oauth/usage") {
+            (
+                429,
+                vec![("retry-after".to_string(), "0".to_string())],
+                r#"{"error":{"type":"rate_limit_error"}}"#.to_string(),
+            )
+        } else if path.starts_with("/api/oauth/profile") {
+            (503, Vec::new(), "{}".to_string())
+        } else {
+            (404, Vec::new(), "{}".to_string())
+        }
+    })
+}
+
+/// The 2026-11-28 blind spot: the switch landed on an account whose last
+/// `/usage` body said 5h 0% with no window, then `/usage` refused it for two
+/// hours while its sessions took the window to 40%. The probe may not touch a
+/// window it never saw open (#110), but the status line saw every reply: its
+/// reading lands as a live one, and no request goes out.
+#[test]
+fn run_fetch_reads_the_status_line_feed_on_a_window_last_read_at_zero() {
+    let home = crate::testutil::HomeSandbox::new();
+    crate::testutil::register_names(&["a"]);
+    let now = crate::usage::now_epoch_secs();
+    let week = now + 300_000;
+    let mut prev = header_fallback_prev(now + 6_000, week);
+    prev.five_hour = Some(crate::usage::UsageWindow {
+        utilization: 0.0,
+        resets_at: None,
+    });
+    save_feed_reading(now, 10, (40.0, now + 10_800), (24.0, week));
+    let (base, server) = feed_server(6, 200);
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let rig = HeaderFallbackRig::new(prev, true);
+
+    let outcome = rig.fetch();
+    let seen = server.join().expect("listener");
+    assert!(outcome.from_fetch && outcome.from_headers, "a live reading");
+    assert!(
+        outcome.usage_rate_limited,
+        "the /usage 429 still governs /usage"
+    );
+    let info = outcome.info.as_ref().expect("info");
+    assert_eq!(info.five_hour.as_ref().map(|w| w.utilization), Some(40.0));
+    assert_eq!(info.seven_day.as_ref().map(|w| w.utilization), Some(24.0));
+    assert_eq!(
+        info.five_hour
+            .as_ref()
+            .and_then(|w| w.resets_at.as_deref())
+            .and_then(crate::usage::iso_to_epoch_secs),
+        Some(now + 10_800)
+    );
+    assert_eq!(info.weekly_scoped.len(), 1, "the per-model week stays");
+    assert_eq!(probes_sent(&seen), 0, "the feed sends nothing: {seen:?}");
+}
+
+/// A reading whose 7d reset is another account's never lands here.
+#[test]
+fn run_fetch_ignores_a_feed_reading_of_another_account() {
+    let home = crate::testutil::HomeSandbox::new();
+    crate::testutil::register_names(&["a"]);
+    let now = crate::usage::now_epoch_secs();
+    let week = now + 300_000;
+    let mut prev = header_fallback_prev(now + 6_000, week);
+    prev.five_hour = Some(crate::usage::UsageWindow {
+        utilization: 0.0,
+        resets_at: None,
+    });
+    save_feed_reading(now, 10, (40.0, now + 10_800), (24.0, week + 50_000));
+    let (base, server) = feed_server(6, 200);
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let rig = HeaderFallbackRig::new(prev, true);
+
+    let outcome = rig.fetch();
+    let seen = server.join().expect("listener");
+    assert!(
+        !outcome.from_fetch,
+        "no reading of this account: the bail stands"
+    );
+    assert_eq!(probes_sent(&seen), 0, "{seen:?}");
+}
+
+/// One reading lands once: after it is applied, the next slot with no newer
+/// reply falls back to the probe, never re-stamping an old reading as fresh.
+#[test]
+fn a_feed_reading_already_applied_is_not_applied_again() {
+    let home = crate::testutil::HomeSandbox::new();
+    crate::testutil::register_names(&["a"]);
+    let now = crate::usage::now_epoch_secs();
+    let week = now + 300_000;
+    save_feed_reading(now, 10, (40.0, now + 10_800), (24.0, week));
+    let (base, server) = feed_server(12, 503);
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let rig = HeaderFallbackRig::new(header_fallback_prev(now + 6_000, week), true);
+    let status: super::StatusStore = Arc::new(RankedMutex::new(HashMap::new()));
+    let last_fetched: super::LastFetchedAt = Arc::new(RankedMutex::new(HashMap::new()));
+
+    let first = rig.fetch();
+    assert!(first.from_fetch, "the first slot takes the reading");
+    super::apply_outcome(
+        first,
+        &rig.store,
+        &status,
+        &last_fetched,
+        &rig.streaks,
+        REFRESH_INTERVAL_MS,
+        true,
+        false,
+        &rig.weekly_reset_kicks,
+    )
+    .expect("landing");
+    let second = rig.fetch();
+    let seen = server.join().expect("listener");
+    assert!(!second.from_fetch, "the same reading does not land twice");
+    assert_eq!(probes_sent(&seen), 1, "the second slot probes: {seen:?}");
 }

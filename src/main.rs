@@ -247,6 +247,7 @@ fn torn_store_notice_applies(command: &Command) -> bool {
             | Command::Mcp
             | Command::McpAwaitJob
             | Command::HookProfileChangedNote
+            | Command::StatuslineFeed
             | Command::HookReadExempt
             | Command::SelfHeal
             | Command::Complete { .. }
@@ -351,6 +352,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Mcp => mcp::serve(),
         Command::McpAwaitJob => mcp::await_job(),
         Command::HookProfileChangedNote => hook_note::run(),
+        Command::StatuslineFeed => crate::usage::statusline_feed::run(),
         Command::HookReadExempt => {
             cc_exempt::run_read_hook();
             Ok(())

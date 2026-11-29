@@ -15,6 +15,9 @@ mod inference;
 // The auto-start kick sends the probe's request, so the two cannot drift apart.
 pub(crate) use inference::anthropic::send as anthropic_send;
 mod scheduler;
+// Usage read off Claude Code's own status line: `clauth statusline-feed`
+// saves it, the scheduler reads it where it would probe.
+pub(crate) mod statusline_feed;
 // The partition/tick pair is unreachable in production (`mod scheduler` is
 // private and this re-export is `#[cfg(test)]`); tests in other modules drive
 // it through here, so the shipped binary's reachability stays as the base had

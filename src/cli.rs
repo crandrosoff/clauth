@@ -514,6 +514,11 @@ pub(crate) enum Command {
     #[command(hide = true)]
     SelfHeal,
 
+    /// The status-line body: read Claude Code's status-line object on stdin
+    /// and save its 5h and 7d reading for the scheduler. Prints nothing.
+    #[command(hide = true)]
+    StatuslineFeed,
+
     /// The `PreToolUse` `Read` hook `clauth start` and `delegate` inject: read
     /// the hook payload on stdin and allow a read of the session's own tool
     /// result that resolves through the runtime's `projects` link.
