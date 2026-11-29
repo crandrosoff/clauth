@@ -32405,3 +32405,36 @@ fn a_feed_reading_older_than_the_stored_body_never_lands() {
     assert!(!outcome.from_fetch, "the newer stored body stands");
     assert_eq!(probes_sent(&seen), 0, "{seen:?}");
 }
+
+/// The 429's disk body is newer than the copy in memory (another scheduler
+/// held the lease and wrote it): a feed reading observed between the two
+/// never lands over it.
+#[test]
+fn a_feed_reading_older_than_the_disk_body_never_lands() {
+    let home = crate::testutil::HomeSandbox::new();
+    crate::testutil::register_names(&["a"]);
+    let now = crate::usage::now_epoch_secs();
+    let week = now + 300_000;
+    let mut prev = header_fallback_prev(now + 6_000, week);
+    prev.five_hour = Some(crate::usage::UsageWindow {
+        utilization: 0.0,
+        resets_at: None,
+    });
+    prev.fetched_at = Some(((now - 60) * 1000) as u64);
+    save_feed_reading(now, 10, (40.0, now + 10_800), (24.0, week));
+    let (base, server) = feed_server(6, 200);
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let rig = HeaderFallbackRig::new(prev.clone(), true);
+    let mut newer = prev;
+    newer.fetched_at = Some(((now - 5) * 1000) as u64);
+    crate::profile_cache::write_profile_cache(
+        &crate::profile::ProfileName::from("a"),
+        crate::profile_cache::USAGE_CACHE_FILE,
+        &newer,
+    );
+
+    let outcome = rig.fetch();
+    let seen = server.join().expect("listener");
+    assert!(!outcome.from_fetch, "the newer disk body stands");
+    assert_eq!(probes_sent(&seen), 0, "{seen:?}");
+}

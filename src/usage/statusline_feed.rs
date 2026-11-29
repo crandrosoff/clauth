@@ -18,9 +18,9 @@
 //! account's stored 7d reset, and of no other account's. A session that
 //! followed a switch therefore never lands its reading on the wrong account.
 //! A session on its own login (a `clauth start` runtime, named by its
-//! `CLAUDE_CONFIG_DIR`) may run on any account, so it saves nothing
-//! ([`saves_for`]): only sessions on the global login, which the active
-//! account is, feed the scheduler.
+//! `CLAUDE_CONFIG_DIR`, or a token in its environment) may run on any
+//! account, so it saves nothing ([`saves_for`]): only sessions on the global
+//! login, which the active account is, feed the scheduler.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -92,10 +92,19 @@ pub(crate) fn parse_payload(input: &str, now: i64) -> Option<(String, FeedReadin
 }
 
 /// Whether a status line run under `config_dir` (its `CLAUDE_CONFIG_DIR`)
-/// may save: only a session on the global login at `global`.
-fn saves_for(config_dir: Option<&std::ffi::OsStr>, global: &Path) -> bool {
-    config_dir.is_none_or(|d| d.is_empty() || Path::new(d) == global)
+/// may save: only a session on the global login at `global`, with no login
+/// of its own in the environment (`own_login`, [`OWN_LOGIN_ENVS`]).
+fn saves_for(config_dir: Option<&std::ffi::OsStr>, global: &Path, own_login: bool) -> bool {
+    !own_login && config_dir.is_none_or(|d| d.is_empty() || Path::new(d) == global)
 }
+
+/// The variables that log a Claude Code session in as an account of their
+/// own, whatever the global login holds.
+const OWN_LOGIN_ENVS: [&str; 3] = [
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+];
 
 pub(crate) fn feed_dir() -> Option<PathBuf> {
     crate::profile::clauth_dir()
@@ -128,7 +137,10 @@ pub(crate) fn run() -> anyhow::Result<()> {
         .read_to_string(&mut input);
     let global = crate::profile::claude_dir().ok();
     let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
-    if global.is_some_and(|g| saves_for(config_dir.as_deref(), &g))
+    let own_login = OWN_LOGIN_ENVS
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    if global.is_some_and(|g| saves_for(config_dir.as_deref(), &g, own_login))
         && let Some(dir) = feed_dir()
     {
         let _ = save_in(&dir, &input, crate::usage::now_epoch_secs());
@@ -322,15 +334,20 @@ mod tests {
     #[test]
     fn only_a_session_on_the_global_login_saves() {
         let global = Path::new("/home/u/.claude");
-        assert!(saves_for(None, global));
-        assert!(saves_for(Some(std::ffi::OsStr::new("")), global));
-        assert!(saves_for(Some(global.as_os_str()), global));
+        assert!(saves_for(None, global, false));
+        assert!(saves_for(Some(std::ffi::OsStr::new("")), global, false));
+        assert!(saves_for(Some(global.as_os_str()), global, false));
         assert!(
             !saves_for(
                 Some(std::ffi::OsStr::new("/home/u/.clauth/profiles/b/rt-1")),
-                global
+                global,
+                false
             ),
             "a session on its own login may run on any account"
+        );
+        assert!(
+            !saves_for(None, global, true),
+            "a token in the environment logs the session in as any account"
         );
     }
 

@@ -2996,13 +2996,16 @@ fn feed_reading_over_429(
 
 /// The feed reading [`feed_reading_over_429`] may land: this account's, matched
 /// by its stored 7d reset so a reading of any other account never lands here,
-/// and observed after the stored body was fetched. A feed landing stamps its
-/// observation as the body's `fetched_at`, so one reading lands once, and the
-/// stamp is on disk, so a restart or a rename keeps the rule.
+/// and observed after the stored body was fetched: the copy in memory, or
+/// the 429's disk body (`disk_fetched_at`) when another scheduler wrote a
+/// newer one. A feed landing stamps its observation as the body's
+/// `fetched_at`, so one reading lands once, and the stamp is on disk, so a
+/// restart or a rename keeps the rule.
 fn newest_feed_reading(
     entry: &TokenEntry,
     store: &UsageStore,
     reading: &UsageInfo,
+    disk_fetched_at: Option<u64>,
     now_secs: i64,
 ) -> Option<crate::usage::statusline_feed::FeedReading> {
     let reset_of = |info: &UsageInfo| {
@@ -3022,7 +3025,11 @@ fn newest_feed_reading(
     let dir = crate::usage::statusline_feed::feed_dir()?;
     let feed = crate::usage::statusline_feed::newest_matching(&dir, week, &others, now_secs)?;
     let observed_ms = u64::try_from(feed.observed_at).ok()?.saturating_mul(1000);
-    if reading.fetched_at.is_some_and(|at| observed_ms <= at) {
+    if reading
+        .fetched_at
+        .max(disk_fetched_at)
+        .is_some_and(|at| observed_ms <= at)
+    {
         return None;
     }
     Some(feed)
@@ -3157,7 +3164,8 @@ fn header_reading_over_429(
     };
     // Active again after the scan, as the probe checks again before it sends:
     // a switch can land while the dir is read.
-    if let Some(feed) = newest_feed_reading(entry, store, &reading, now_secs)
+    let disk_fetched_at = outcome.info.as_ref().and_then(|i| i.fetched_at);
+    if let Some(feed) = newest_feed_reading(entry, store, &reading, disk_fetched_at, now_secs)
         && config
             .lock()
             .map(|c| c.is_active(&entry.name))
