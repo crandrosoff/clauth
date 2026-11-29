@@ -17,6 +17,10 @@
 //! differs per account by hours: within [`MATCH_TOLERANCE_SECS`] of the
 //! account's stored 7d reset, and of no other account's. A session that
 //! followed a switch therefore never lands its reading on the wrong account.
+//! A session on its own login (a `clauth start` runtime, named by its
+//! `CLAUDE_CONFIG_DIR`) may run on any account, so it saves nothing
+//! ([`saves_for`]): only sessions on the global login, which the active
+//! account is, feed the scheduler.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -33,8 +37,8 @@ pub(crate) const FEED_MAX_AGE_SECS: i64 = 300;
 
 /// How far a reading's 7d reset may sit from an account's stored one and still
 /// be that account's. Accounts' weekly resets differ by hours; the status line
-/// and `/usage` differ by under a second for the same account.
-pub(crate) const MATCH_TOLERANCE_SECS: i64 = 600;
+/// and `/usage` differed by 0.4 s for the same account (2026-11-28).
+pub(crate) const MATCH_TOLERANCE_SECS: i64 = 60;
 
 /// Saved readings older than this are removed on a scan: one file per session,
 /// and sessions end.
@@ -87,6 +91,12 @@ pub(crate) fn parse_payload(input: &str, now: i64) -> Option<(String, FeedReadin
     ))
 }
 
+/// Whether a status line run under `config_dir` (its `CLAUDE_CONFIG_DIR`)
+/// may save: only a session on the global login at `global`.
+fn saves_for(config_dir: Option<&std::ffi::OsStr>, global: &Path) -> bool {
+    config_dir.is_none_or(|d| d.is_empty() || Path::new(d) == global)
+}
+
 pub(crate) fn feed_dir() -> Option<PathBuf> {
     crate::profile::clauth_dir()
         .ok()
@@ -116,7 +126,11 @@ pub(crate) fn run() -> anyhow::Result<()> {
     let _ = std::io::stdin()
         .take(MAX_PAYLOAD_BYTES)
         .read_to_string(&mut input);
-    if let Some(dir) = feed_dir() {
+    let global = crate::profile::claude_dir().ok();
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
+    if global.is_some_and(|g| saves_for(config_dir.as_deref(), &g))
+        && let Some(dir) = feed_dir()
+    {
         let _ = save_in(&dir, &input, crate::usage::now_epoch_secs());
     }
     Ok(())
@@ -272,7 +286,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            newest_matching(dir.path(), week, &[week + 120], now).is_none(),
+            newest_matching(dir.path(), week, &[week + 30], now).is_none(),
             "two accounts share the reset hour: no attribution"
         );
         save_in(
@@ -288,6 +302,35 @@ mod tests {
         assert!(
             newest_matching(dir.path(), week + 3_600, &[], now).is_none(),
             "no match"
+        );
+    }
+
+    #[test]
+    fn a_reading_two_minutes_off_the_stored_reset_is_not_matched() {
+        let dir = scratch();
+        let now = 1_795_900_000;
+        let week = now + 300_000;
+        save_in(
+            dir.path(),
+            &payload("s", (30.0, now + 9_000), (20.0, week + 120)),
+            now - 5,
+        )
+        .unwrap();
+        assert!(newest_matching(dir.path(), week, &[], now).is_none());
+    }
+
+    #[test]
+    fn only_a_session_on_the_global_login_saves() {
+        let global = Path::new("/home/u/.claude");
+        assert!(saves_for(None, global));
+        assert!(saves_for(Some(std::ffi::OsStr::new("")), global));
+        assert!(saves_for(Some(global.as_os_str()), global));
+        assert!(
+            !saves_for(
+                Some(std::ffi::OsStr::new("/home/u/.clauth/profiles/b/rt-1")),
+                global
+            ),
+            "a session on its own login may run on any account"
         );
     }
 

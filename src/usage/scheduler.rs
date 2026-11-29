@@ -2963,42 +2963,11 @@ fn usage_wait_until(name: &ProfileName) -> Option<u64> {
         .and_then(|m| m.get(name.as_str()).copied())
 }
 
-/// When each profile's newest stored reading was observed, in epoch seconds:
-/// a live landing's own instant, or a status-line reading's observation. A
-/// status-line reading lands only when it is newer
-/// ([`feed_reading_over_429`]), so an old one is never stamped fresh again
-/// and never replaces a newer `/usage` or probe reading. Process memory only:
-/// a restart forgets it, and the first feed reading after it may land.
-static LAST_OBSERVED_AT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, i64>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
-fn last_observed_at(name: &ProfileName) -> Option<i64> {
-    LAST_OBSERVED_AT
-        .lock()
-        .ok()
-        .and_then(|m| m.get(name.as_str()).copied())
-}
-
-fn note_observed_at(name: &ProfileName, at: Option<i64>) {
-    if let Ok(mut m) = LAST_OBSERVED_AT.lock() {
-        match at {
-            Some(secs) => {
-                m.insert(name.to_string(), secs);
-            }
-            None => {
-                m.remove(name.as_str());
-            }
-        }
-    }
-}
-
-/// Drop `name`'s `/usage` wait and its last observation: the credential
-/// forget clears them with the login's other name-keyed state, so a new pair
-/// asks `/usage` at its first slot instead of waiting out a refusal the old
-/// pair earned.
+/// Drop `name`'s `/usage` wait: the credential forget clears it with the
+/// login's other name-keyed state, so a new pair asks `/usage` at its first
+/// slot instead of waiting out a refusal the old pair earned.
 pub(crate) fn forget_usage_wait(name: &ProfileName) {
     set_usage_wait_until(name, None);
-    note_observed_at(name, None);
 }
 
 /// The active account's newest status-line reading, standing in for the
@@ -3027,7 +2996,9 @@ fn feed_reading_over_429(
 
 /// The feed reading [`feed_reading_over_429`] may land: this account's, matched
 /// by its stored 7d reset so a reading of any other account never lands here,
-/// and newer than its last stored observation, so one reading lands once.
+/// and observed after the stored body was fetched. A feed landing stamps its
+/// observation as the body's `fetched_at`, so one reading lands once, and the
+/// stamp is on disk, so a restart or a rename keeps the rule.
 fn newest_feed_reading(
     entry: &TokenEntry,
     store: &UsageStore,
@@ -3050,7 +3021,8 @@ fn newest_feed_reading(
         .collect();
     let dir = crate::usage::statusline_feed::feed_dir()?;
     let feed = crate::usage::statusline_feed::newest_matching(&dir, week, &others, now_secs)?;
-    if last_observed_at(&entry.name).is_some_and(|at| feed.observed_at <= at) {
+    let observed_ms = u64::try_from(feed.observed_at).ok()?.saturating_mul(1000);
+    if reading.fetched_at.is_some_and(|at| observed_ms <= at) {
         return None;
     }
     Some(feed)
@@ -3183,7 +3155,14 @@ fn header_reading_over_429(
     else {
         return outcome;
     };
-    if let Some(feed) = newest_feed_reading(entry, store, &reading, now_secs) {
+    // Active again after the scan, as the probe checks again before it sends:
+    // a switch can land while the dir is read.
+    if let Some(feed) = newest_feed_reading(entry, store, &reading, now_secs)
+        && config
+            .lock()
+            .map(|c| c.is_active(&entry.name))
+            .unwrap_or(false)
+    {
         return feed_reading_over_429(&reading, outcome, feed);
     }
     // The probe is a messages request, which opens a 5h window (#110). Send it
@@ -3508,8 +3487,14 @@ fn apply_outcome_flagged(
             info.five_hour = None;
         }
         // The age clock: only a live fetch re-ages the body, so the plan ride
-        // above keeps whatever stamp the loaded snapshot already carried.
-        info.fetched_at = Some(now.as_millis());
+        // above keeps whatever stamp the loaded snapshot already carried. A
+        // status-line reading is as old as its observation.
+        info.fetched_at = Some(
+            outcome
+                .observed_at
+                .and_then(|s| u64::try_from(s).ok())
+                .map_or(now.as_millis(), |s| s.saturating_mul(1000)),
+        );
         info
     });
 
@@ -3597,12 +3582,6 @@ fn apply_outcome_flagged(
                 // Cached only fills the store when no entry exists (cold start).
                 if is_fresh || !s.contains_key(outcome.name.as_str()) {
                     s.insert(outcome.name.to_string(), info.clone());
-                    if is_fresh {
-                        note_observed_at(
-                            &outcome.name,
-                            Some(outcome.observed_at.unwrap_or_else(now_epoch_secs)),
-                        );
-                    }
                 } else if let Some(plan) = &plan_refresh
                     && let Some(existing) = s.get_mut(outcome.name.as_str())
                 {

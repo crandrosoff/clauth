@@ -32380,3 +32380,28 @@ fn a_feed_reading_already_applied_is_not_applied_again() {
     assert!(!second.from_fetch, "the same reading does not land twice");
     assert_eq!(probes_sent(&seen), 1, "the second slot probes: {seen:?}");
 }
+
+/// A reading observed before the stored body was fetched never replaces it,
+/// even in a process that has seen neither land (a daemon restart).
+#[test]
+fn a_feed_reading_older_than_the_stored_body_never_lands() {
+    let home = crate::testutil::HomeSandbox::new();
+    crate::testutil::register_names(&["a"]);
+    let now = crate::usage::now_epoch_secs();
+    let week = now + 300_000;
+    let mut prev = header_fallback_prev(now + 6_000, week);
+    prev.five_hour = Some(crate::usage::UsageWindow {
+        utilization: 0.0,
+        resets_at: None,
+    });
+    prev.fetched_at = Some(((now - 5) * 1000) as u64);
+    save_feed_reading(now, 10, (40.0, now + 10_800), (24.0, week));
+    let (base, server) = feed_server(6, 200);
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let rig = HeaderFallbackRig::new(prev, true);
+
+    let outcome = rig.fetch();
+    let seen = server.join().expect("listener");
+    assert!(!outcome.from_fetch, "the newer stored body stands");
+    assert_eq!(probes_sent(&seen), 0, "{seen:?}");
+}
