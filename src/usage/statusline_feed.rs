@@ -98,13 +98,35 @@ fn saves_for(config_dir: Option<&std::ffi::OsStr>, global: &Path, own_login: boo
     !own_login && config_dir.is_none_or(|d| d.is_empty() || Path::new(d) == global)
 }
 
-/// The variables that log a Claude Code session in as an account of their
-/// own, whatever the global login holds.
-const OWN_LOGIN_ENVS: [&str; 3] = [
+/// Credential overrides and handoffs that can bypass the global login.
+const OWN_LOGIN_ENVS: [&str; 8] = [
     "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
     "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
     "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_BG_AUTH_SNAPSHOT_PATH",
 ];
+
+/// Claude Code passes `CLAUDE_PID` to the status line, but may consume or
+/// scrub credentials and their markers before spawning it. Check the launch
+/// environment too when the session identifies its process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn session_may_use_own_login() -> bool {
+    let Some(pid) = std::env::var_os("CLAUDE_PID") else {
+        return false;
+    };
+    pid.to_str()
+        .and_then(|pid| pid.parse::<u32>().ok())
+        .and_then(crate::runtime::process_environ)
+        .is_none_or(|env| {
+            OWN_LOGIN_ENVS
+                .iter()
+                .any(|key| crate::runtime::environ_sets(&env, key))
+        })
+}
 
 pub(crate) fn feed_dir() -> Option<PathBuf> {
     crate::profile::clauth_dir()
@@ -140,6 +162,8 @@ pub(crate) fn run() -> anyhow::Result<()> {
     let own_login = OWN_LOGIN_ENVS
         .iter()
         .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let own_login = own_login || session_may_use_own_login();
     if global.is_some_and(|g| saves_for(config_dir.as_deref(), &g, own_login))
         && let Some(dir) = feed_dir()
     {
@@ -349,6 +373,94 @@ mod tests {
             !saves_for(None, global, true),
             "a token in the environment logs the session in as any account"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn statusline_feed_refuses_alternate_login_environment() {
+        const TEST_HOME: &str = "CLAUTH_TEST_STATUSLINE_FEED_HOME";
+        if let Some(path) = std::env::var_os(TEST_HOME) {
+            crate::profile::set_home_override(path.into());
+            run().expect("run the status-line command");
+            return;
+        }
+
+        let dir = scratch();
+        let input = dir.path().join("input.json");
+        let reading = dir.path().join(".clauth/statusline/test-session.json");
+        std::fs::write(&input, payload("test-session", (40.0, 100), (24.0, 200)))
+            .expect("write status-line payload");
+        let run_with = |env: &[(&str, &str)]| {
+            let output = crate::testutil::reentry_command(
+                "usage::statusline_feed::tests::statusline_feed_refuses_alternate_login_environment",
+                &[],
+            )
+            .env_clear()
+            .env(TEST_HOME, dir.path())
+            .envs(env.iter().copied())
+            .stdin(std::fs::File::open(&input).expect("open status-line payload"))
+            .status()
+            .expect("re-enter the test binary");
+            assert!(output.success(), "status-line command exited {output}");
+        };
+
+        run_with(&[]);
+        std::fs::remove_file(&reading).expect("global login must save the reading");
+
+        let mut saved_with = Vec::new();
+        for (key, value) in [
+            ("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "4"),
+            ("CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "4"),
+            ("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/another/login"),
+            ("CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR", "4"),
+            ("CLAUDE_BG_AUTH_SNAPSHOT_PATH", "/another/login.json"),
+        ] {
+            run_with(&[(key, value)]);
+            if reading.exists() {
+                std::fs::remove_file(&reading).expect("remove the unexpected reading");
+                saved_with.push(key);
+            }
+        }
+        assert!(
+            saved_with.is_empty(),
+            "saved with alternate login: {saved_with:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn statusline_feed_checks_the_session_environment_before_it_was_scrubbed() {
+        let dir = scratch();
+        let input = dir.path().join("input.json");
+        let reading = dir.path().join(".clauth/statusline/test-session.json");
+        std::fs::write(&input, payload("test-session", (40.0, 100), (24.0, 200)))
+            .expect("write status-line payload");
+        for own_login in [true, false] {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("30").env_clear();
+            if own_login {
+                command.env("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "4");
+            }
+            let mut session = command.spawn().expect("start the fixture session");
+            let result = crate::testutil::reentry_command(
+                "usage::statusline_feed::tests::statusline_feed_refuses_alternate_login_environment",
+                &[],
+            )
+            .env_clear()
+            .env("CLAUTH_TEST_STATUSLINE_FEED_HOME", dir.path())
+            .env("CLAUDE_PID", session.id().to_string())
+            .stdin(std::fs::File::open(&input).expect("open status-line payload"))
+            .status();
+            session.kill().expect("stop fixture process");
+            session.wait().expect("reap fixture process");
+
+            assert!(result.expect("re-enter the test binary").success());
+            assert_eq!(
+                reading.exists(),
+                !own_login,
+                "the parent credential suppresses the reading"
+            );
+        }
     }
 
     #[test]

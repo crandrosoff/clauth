@@ -32290,6 +32290,7 @@ fn run_fetch_reads_the_status_line_feed_on_a_window_last_read_at_zero() {
     let now = crate::usage::now_epoch_secs();
     let week = now + 300_000;
     let mut prev = header_fallback_prev(now + 6_000, week);
+    prev.fetched_at = Some(((now - 60) * 1000) as u64);
     prev.five_hour = Some(crate::usage::UsageWindow {
         utilization: 0.0,
         resets_at: None,
@@ -32328,6 +32329,7 @@ fn run_fetch_ignores_a_feed_reading_of_another_account() {
     let now = crate::usage::now_epoch_secs();
     let week = now + 300_000;
     let mut prev = header_fallback_prev(now + 6_000, week);
+    prev.fetched_at = Some(((now - 60) * 1000) as u64);
     prev.five_hour = Some(crate::usage::UsageWindow {
         utilization: 0.0,
         resets_at: None,
@@ -32357,7 +32359,9 @@ fn a_feed_reading_already_applied_is_not_applied_again() {
     save_feed_reading(now, 10, (40.0, now + 10_800), (24.0, week));
     let (base, server) = feed_server(12, 503);
     let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
-    let rig = HeaderFallbackRig::new(header_fallback_prev(now + 6_000, week), true);
+    let mut prev = header_fallback_prev(now + 6_000, week);
+    prev.fetched_at = Some(((now - 60) * 1000) as u64);
+    let rig = HeaderFallbackRig::new(prev, true);
     let status: super::StatusStore = Arc::new(RankedMutex::new(HashMap::new()));
     let last_fetched: super::LastFetchedAt = Arc::new(RankedMutex::new(HashMap::new()));
 
@@ -32436,5 +32440,40 @@ fn a_feed_reading_older_than_the_disk_body_never_lands() {
     let outcome = rig.fetch();
     let seen = server.join().expect("listener");
     assert!(!outcome.from_fetch, "the newer disk body stands");
+    assert_eq!(probes_sent(&seen), 0, "{seen:?}");
+}
+
+#[test]
+fn a_feed_reading_older_than_an_undated_disk_body_never_lands() {
+    let home = crate::testutil::HomeSandbox::new();
+    crate::testutil::register_names(&["a"]);
+    let now = crate::usage::now_epoch_secs();
+    let week = now + 300_000;
+    let mut prev = header_fallback_prev(now + 6_000, week);
+    prev.five_hour = Some(crate::usage::UsageWindow {
+        utilization: 0.0,
+        resets_at: None,
+    });
+    prev.fetched_at = Some(((now - 60) * 1000) as u64);
+    save_feed_reading(now, 10, (40.0, now + 10_800), (24.0, week));
+    let (base, server) = feed_server(6, 200);
+    let _endpoints = crate::testutil::EndpointSandbox::new(&home, &base);
+    let rig = HeaderFallbackRig::new(prev.clone(), true);
+    let mut newer = prev;
+    newer.fetched_at = None;
+    newer.seven_day.as_mut().unwrap().utilization = 36.0;
+    let name = crate::profile::ProfileName::from("a");
+    crate::profile_cache::write_profile_cache(
+        &name,
+        crate::profile_cache::USAGE_CACHE_FILE,
+        &newer,
+    );
+    assert!(super::usage_cache_clock(&name).unwrap() > ((now - 10) * 1000) as u64);
+
+    let outcome = rig.fetch();
+    let seen = server.join().expect("listener");
+    assert!(!outcome.from_fetch, "the newer undated disk body stands");
+    let remaining = outcome.info.expect("disk fallback");
+    assert_eq!(remaining.seven_day.unwrap().utilization, 36.0);
     assert_eq!(probes_sent(&seen), 0, "{seen:?}");
 }

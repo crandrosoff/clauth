@@ -2996,11 +2996,10 @@ fn feed_reading_over_429(
 
 /// The feed reading [`feed_reading_over_429`] may land: this account's, matched
 /// by its stored 7d reset so a reading of any other account never lands here,
-/// and observed after the stored body was fetched: the copy in memory, or
-/// the 429's disk body (`disk_fetched_at`) when another scheduler wrote a
-/// newer one. A feed landing stamps its observation as the body's
-/// `fetched_at`, so one reading lands once, and the stamp is on disk, so a
-/// restart or a rename keeps the rule.
+/// and observed after both the memory body and the 429's disk body were
+/// fetched. Both must carry their own timestamps: the current disk mtime
+/// may belong to a different snapshot. A feed landing stamps its observation
+/// as the body's `fetched_at`, so a restart or rename preserves the bound.
 fn newest_feed_reading(
     entry: &TokenEntry,
     store: &UsageStore,
@@ -3008,6 +3007,7 @@ fn newest_feed_reading(
     disk_fetched_at: Option<u64>,
     now_secs: i64,
 ) -> Option<crate::usage::statusline_feed::FeedReading> {
+    let newest_fetched_at = reading.fetched_at?.max(disk_fetched_at?);
     let reset_of = |info: &UsageInfo| {
         info.seven_day
             .as_ref()
@@ -3025,14 +3025,7 @@ fn newest_feed_reading(
     let dir = crate::usage::statusline_feed::feed_dir()?;
     let feed = crate::usage::statusline_feed::newest_matching(&dir, week, &others, now_secs)?;
     let observed_ms = u64::try_from(feed.observed_at).ok()?.saturating_mul(1000);
-    if reading
-        .fetched_at
-        .max(disk_fetched_at)
-        .is_some_and(|at| observed_ms <= at)
-    {
-        return None;
-    }
-    Some(feed)
+    (observed_ms > newest_fetched_at).then_some(feed)
 }
 
 /// The stored `reading` with its 5h and 7d windows replaced by a header
